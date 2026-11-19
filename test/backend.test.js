@@ -13,12 +13,14 @@ import {
   createCollector,
   createDownloadControl,
   createController,
+  firstExistingFile,
   isTailscaleAddress,
   listen,
   normalizeRadarrQueue,
   normalizeSonarrQueue,
   pickLanIp,
   readBazarrApiKey,
+  readSeerrApiKey,
   waitingInArrs,
   withoutDownloading,
 } from '../backend/server.js';
@@ -280,6 +282,52 @@ describe('estado de cada parte', () => {
     const status = await createCollector(config, { run: fakeRun(), lanIp: async () => null })();
     assert.equal(partOf(status, 'seerr').state, 'warning');
     assert.equal(partOf(status, 'seerr').version, '3.5.1');
+  });
+
+  describe('clave de Seerr en C:\\Seerr o en la carpeta vieja', () => {
+    // Fake roots standing in for C:\Seerr (setup wizard) and C:\Develop\seerr (first manual install).
+    const seerrFile = (root, key) => {
+      const dir = path.join(tmp, root, 'app', 'config');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, 'settings.json');
+      if (key) fs.writeFileSync(file, JSON.stringify({ main: { apiKey: key } }));
+      return file;
+    };
+
+    it('la app busca primero en C:\\Seerr y después en la carpeta vieja', () => {
+      assert.deepEqual(DEFAULT_CONFIG.services.seerr.keyFile, [
+        'C:\\Seerr\\app\\config\\settings.json',
+        'C:\\Develop\\seerr\\app\\config\\settings.json',
+      ]);
+    });
+
+    it('usa la de C:\\Seerr cuando existe', async () => {
+      const fresh = seerrFile('Seerr-nueva', 'CLAVE-NUEVA');
+      const old = seerrFile('seerr-vieja-1', 'CLAVE-VIEJA');
+      assert.equal(firstExistingFile([fresh, old]), fresh);
+      assert.equal(await readSeerrApiKey([fresh, old]), 'CLAVE-NUEVA');
+    });
+
+    it('usa la de la carpeta vieja si no hay C:\\Seerr', async () => {
+      const fresh = seerrFile('Seerr-ausente-1');
+      const old = seerrFile('seerr-vieja-2', 'CLAVE-VIEJA');
+      assert.equal(await readSeerrApiKey([fresh, old]), 'CLAVE-VIEJA');
+      // Through the collector too, with the list in the injectable config.
+      const config = await buildConfig();
+      config.services.seerr.keyFile = [fresh, write('seerr-lista.json', JSON.stringify({ main: { apiKey: KEYS.seerr } }))];
+      const status = await createCollector(config, { run: fakeRun(), lanIp: async () => null })();
+      assert.equal(partOf(status, 'seerr').state, 'ok');
+    });
+
+    it('sin ninguna de las dos, Seerr sigue vivo pero sin datos de pedidos', async () => {
+      const files = [seerrFile('Seerr-ausente-2'), seerrFile('seerr-ausente-3')];
+      await assert.rejects(readSeerrApiKey(files), /No se pudo leer su configuración/);
+      const config = await buildConfig();
+      config.services.seerr.keyFile = files;
+      const part = partOf(await createCollector(config, { run: fakeRun(), lanIp: async () => null })(), 'seerr');
+      assert.equal(part.state, 'warning');
+      assert.match(part.detail, /No se pudo leer su configuración/);
+    });
   });
 
   it('el bot se detecta por agent.js y su ausencia es caída', async () => {
@@ -579,6 +627,17 @@ describe('frenar y levantar', () => {
     await act('qbittorrent', 'start');
     assert.ok(state.calls.some((call) => call.at(-1).includes("Start-ScheduledTask -TaskName 'Seerr'")));
     assert.ok(state.calls.some((call) => call[0] === 'explorer.exe' && call[1].endsWith('qbittorrent.exe')));
+  });
+
+  it('frena Seerr esté en C:\\Seerr o en la carpeta vieja', async () => {
+    const config = await buildConfig();
+    const state = recorder();
+    await createController(config, options(state))('seerr', 'stop');
+    const script = state.calls[0].at(-1);
+    // -like ignores case in PowerShell, so it matches C:\Seerr\node\node.exe and C:\Develop\seerr\node\node.exe.
+    assert.match(script, /\$_\.CommandLine -like '\*\\seerr\\node\\node\.exe\*'/);
+    assert.doesNotMatch(script, /-clike/);
+    assert.match(script, /Stop-Process/);
   });
 
   it('un servicio que ya estaba frenado o levantado no es un error', async () => {

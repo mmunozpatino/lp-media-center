@@ -278,7 +278,7 @@ Solo `127.0.0.1` desde el backend. Lo marcado como comprobado se probó el 2026-
 | Bazarr | 6767 | `/api/system/status`, `/api/system/health`, `/api/providers`, con cabecera `X-API-KEY` | `auth.apikey` en `C:\ProgramData\Bazarr\config\config.yaml` | Sí |
 | qBittorrent | 8080 | Si `/api/v2/app/version` responde 403 sin sesión, está vivo | Velocidades y torrents requieren su contraseña | Sí |
 | Jellyfin | 8096 | `/System/Info/Public`; quién está viendo requiere clave | La crea el usuario en Jellyfin | Parte pública |
-| Seerr | 5055 | `/api/v1/status`, `/api/v1/request/count` | `main.apiKey` en `C:\Develop\seerr\app\config\settings.json` | Sí |
+| Seerr | 5055 | `/api/v1/status`, `/api/v1/request/count` | `main.apiKey` en `C:\Seerr\app\config\settings.json` (donde lo arma el asistente de pelis-bot) o, si no existe, `C:\Develop\seerr\app\config\settings.json` (esta PC). Usa el primero que exista, como el desinstalador del asistente; frenarlo busca `\seerr\node\node.exe` con `-like`, que no distingue mayúsculas, así que sirve para las dos | Sí, solo la carpeta vieja |
 | Bot | - | Proceso `node.exe` con `agent.js` | - | Sí |
 | Tailscale | - | `C:\Program Files\Tailscale\tailscale.exe status --json` | - | Sí |
 | Discos | - | `Win32_LogicalDisk` por PowerShell; avisa con menos de 10% libre | - | Sí |

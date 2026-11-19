@@ -9,7 +9,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import dgram from 'node:dgram';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -37,7 +37,13 @@ export const DEFAULT_CONFIG = {
     bazarr: { url: 'http://127.0.0.1:6767', port: 6767, keyFile: 'C:\\ProgramData\\Bazarr\\config\\config.yaml' },
     qbittorrent: { url: 'http://127.0.0.1:8080', port: 8080 },
     jellyfin: { url: 'http://127.0.0.1:8096', port: 8096 },
-    seerr: { url: 'http://127.0.0.1:5055', port: 5055, keyFile: 'C:\\Develop\\seerr\\app\\config\\settings.json' },
+    // C:\Seerr is where the pelis-bot setup wizard builds it; C:\Develop\seerr, the first manual install.
+    // The first file that exists wins (same order as the wizard's uninstaller).
+    seerr: {
+      url: 'http://127.0.0.1:5055',
+      port: 5055,
+      keyFile: ['C:\\Seerr\\app\\config\\settings.json', 'C:\\Develop\\seerr\\app\\config\\settings.json'],
+    },
   },
   tailscaleExe: 'C:\\Program Files\\Tailscale\\tailscale.exe',
   httpTimeoutMs: 4000,
@@ -103,8 +109,15 @@ export async function readBazarrApiKey(file) {
   return requireKey(/^[ \t]+apikey:[ \t]*['"]?([^'"\s]+)/m.exec(block)?.[1]);
 }
 
-async function readSeerrApiKey(file) {
-  const text = await readKeyFile(file);
+/** First path of the list that exists, or the first one if none does (so the read fails as usual). */
+export function firstExistingFile(files) {
+  const list = [files].flat();
+  return list.find((file) => existsSync(file)) ?? list[0];
+}
+
+/** `file` can be one path or a list of candidates: the first one that exists is read. */
+export async function readSeerrApiKey(file) {
+  const text = await readKeyFile(firstExistingFile(file));
   let settings;
   try {
     settings = JSON.parse(text);
@@ -864,6 +877,7 @@ const CONTROLS = {
     start: (run, config) => openProgram(JELLYFIN_TRAY_EXE, run, config),
     stop: (run, config) => powerShellAction(run, STOP_JELLYFIN, config),
   },
+  // Matches C:\Seerr\node\node.exe and C:\Develop\seerr\node\node.exe: PowerShell's -like ignores case.
   seerr: taskControl('Seerr', '\\seerr\\node\\node.exe', 'No se podrán hacer pedidos hasta que lo levantes.'),
   bot: taskControl(
     'Pelis Bot Agent',
