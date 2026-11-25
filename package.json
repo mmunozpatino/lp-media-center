@@ -3,7 +3,7 @@
   "productName": "LP Media Center",
   "version": "0.1.0",
   "description": "LP Cine Vault: panel del servidor casero de películas y series",
-  "author": "mmunozpatino",
+  "author": "ladypurple",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
@@ -29,6 +29,7 @@
   "build": {
     "appId": "ar.lp.mediacenter",
     "productName": "LP Media Center",
+    "copyright": "Copyright © ladypurple",
     "directories": {
       "output": "dist"
     },
