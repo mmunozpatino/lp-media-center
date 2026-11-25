@@ -55,6 +55,93 @@ export const DEFAULT_CONFIG = {
   requestsPageSize: 50,
 };
 
+// --- Programs and functions the user chose (first-run wizard and Settings) ---
+// What is not chosen is not queried and does not show up in the app. Without a saved choice (a fresh backend or one
+// updated from a version without this), everything is on, so nobody loses anything on update.
+
+const FEATURES_FILE = path.join(os.homedir(), '.lp-media-center', 'features.json');
+
+export const SERVER_IDS = ['radarr', 'sonarr', 'prowlarr', 'bazarr', 'qbittorrent', 'jellyfin', 'seerr', 'bot', 'tailscale'];
+
+/**
+ * Each function is on only if it is chosen, at least one of the programs in `needs` is on (empty: none needed) and
+ * every function in `requires` is on. Functions listed later may only require earlier ones.
+ */
+export const FUNCTIONS = {
+  control: { needs: SERVER_IDS },
+  downloads: { needs: ['radarr', 'sonarr'] },
+  pauseDownloads: { needs: ['qbittorrent'], requires: ['downloads'] },
+  manualImport: { needs: ['radarr', 'sonarr'], requires: ['downloads'] },
+  requests: { needs: ['seerr', 'radarr', 'sonarr', 'bot'] },
+  deleteRequests: { needs: ['radarr', 'sonarr'] },
+  library: { needs: ['radarr', 'sonarr'] },
+  jellyfin: { needs: ['jellyfin'] },
+  storage: { needs: [] },
+  network: { needs: [] },
+};
+
+const FUNCTION_IDS = Object.keys(FUNCTIONS);
+
+/** From what is saved (or null) to what is chosen and what is actually on. Anything not saved counts as chosen. */
+export function resolveFeatures(saved) {
+  const valid = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : null;
+  const pick = (ids, group) => Object.fromEntries(ids.map((id) => [id, group?.[id] !== false]));
+  const servers = pick(SERVER_IDS, valid?.servers);
+  const chosen = pick(FUNCTION_IDS, valid?.functions);
+  const functions = {};
+  for (const id of FUNCTION_IDS) {
+    const { needs, requires = [] } = FUNCTIONS[id];
+    functions[id] = chosen[id] && (needs.length === 0 || needs.some((server) => servers[server])) && requires.every((other) => functions[other]);
+  }
+  return { configured: Boolean(valid), selected: { servers, functions: chosen }, enabled: { servers: { ...servers }, functions } };
+}
+
+/** Only known ids with true or false. Null if the body is not a choice. */
+export function cleanFeatureChoice(body) {
+  if (!body || typeof body !== 'object') return null;
+  const clean = (ids, group) => {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) return null;
+    const result = {};
+    for (const id of ids) {
+      if (group[id] === undefined) continue;
+      if (typeof group[id] !== 'boolean') return null;
+      result[id] = group[id];
+    }
+    return result;
+  };
+  const servers = clean(SERVER_IDS, body.servers);
+  const functions = clean(FUNCTION_IDS, body.functions);
+  return servers && functions ? { servers, functions } : null;
+}
+
+export function createFeatures({ file = FEATURES_FILE, now = Date.now } = {}) {
+  function read() {
+    let saved = null;
+    try {
+      saved = JSON.parse(readFileSync(file, 'utf8'));
+    } catch {
+      saved = null;
+    }
+    return resolveFeatures(saved);
+  }
+
+  function save(body) {
+    const choice = cleanFeatureChoice(body);
+    if (!choice) return [400, { error: 'Elección inválida' }];
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      const temporary = `${file}.tmp`;
+      writeFileSync(temporary, JSON.stringify({ ...choice, savedAt: new Date(now()).toISOString() }, null, 2), { mode: 0o600 });
+      renameSync(temporary, file);
+    } catch {
+      return [500, { error: 'No se pudo guardar la elección' }];
+    }
+    return [200, { ok: true, message: 'Elección guardada', features: read() }];
+  }
+
+  return { read, save };
+}
+
 // --- Consultas y claves ---
 
 /** Falla de una parte. `state` es lo que se le informa a la interfaz: 'down' o 'error'. */
@@ -437,13 +524,13 @@ async function fetchQueue({ source, query }, config) {
 }
 
 /** Si una cola falla, se informa esa cola y la otra se muestra igual. */
-async function collectDownloads(config) {
-  const results = await Promise.allSettled(QUEUES.map((queue) => fetchQueue(queue, config)));
+async function collectDownloads(config, queues = QUEUES) {
+  const results = await Promise.allSettled(queues.map((queue) => fetchQueue(queue, config)));
   const items = [];
   const errors = [];
   let truncated = false;
   results.forEach((result, index) => {
-    const queue = QUEUES[index];
+    const queue = queues[index];
     if (result.status === 'rejected') {
       errors.push({ source: queue.source, name: queue.name, message: result.reason.message });
       return;
@@ -469,11 +556,12 @@ async function countImportsSince(source, date, config) {
 }
 
 /** Si falla un programa, suma el otro y lo avisa. Sin ninguno, no hay número. */
-async function collectToday(config) {
+async function collectToday(config, queues = QUEUES) {
+  if (!queues.length) return { today: null };
   const midnight = new Date();
   midnight.setHours(0, 0, 0, 0);
   const results = await Promise.allSettled(
-    QUEUES.map(({ source }) => countImportsSince(source, midnight.toISOString(), config)),
+    queues.map(({ source }) => countImportsSince(source, midnight.toISOString(), config)),
   );
   const counts = results.filter((result) => result.status === 'fulfilled').map((result) => result.value);
   if (!counts.length) return { today: null };
@@ -612,8 +700,9 @@ export function waitingInArrs({ movies = [], series = [] }, requests, downloads)
 }
 
 /** Si uno no responde, se usa lo que haya: esto solo suma pedidos, nunca los saca. */
-async function collectLibraries(config) {
+async function collectLibraries(config, on = () => true) {
   const get = async (source, path) => {
+    if (!on(source)) return null;
     const service = config.services[source];
     const key = await readXmlApiKey(service.keyFile);
     return getJson(`${service.url}/api/v3/${path}`, { headers: { 'X-Api-Key': key }, timeoutMs: config.httpTimeoutMs });
@@ -753,22 +842,52 @@ export function waitingInMailbox(waiting, requests, downloads) {
   return { ...requests, items: [...requests.items, ...items], total: requests.total + items.length };
 }
 
-export function createCollector(config, { run = runCommand, lanIp = detectLanIp, mailbox = null } = {}) {
+/** Tailscale's IPv4 from the network adapters, without running tailscale.exe: for when Tailscale is not monitored. */
+export function pickTailscaleIp(interfaces) {
+  for (const addresses of Object.values(interfaces ?? {})) {
+    for (const entry of addresses ?? []) {
+      if (entry.family === 'IPv4' && isTailscaleAddress(entry.address)) return entry.address;
+    }
+  }
+  return null;
+}
+
+const NO_REQUESTS = { items: [], total: 0, error: null };
+
+export function createCollector(
+  config,
+  { run = runCommand, lanIp = detectLanIp, mailbox = null, features = () => resolveFeatures(null), interfaces = () => os.networkInterfaces() } = {},
+) {
   return async function collect() {
+    const { enabled } = features();
+    const on = (id) => enabled.servers[id];
+    const can = (id) => enabled.functions[id];
+    const queues = can('downloads') ? QUEUES.filter((queue) => on(queue.source)) : [];
     const [parts, downloads, today, transfer, requests, disks, lan, libraries, waiting] = await Promise.all([
-      Promise.all(PARTS.map((part) => probePart(part, config, run))),
-      collectDownloads(config),
-      collectToday(config),
-      collectTransfer(config),
-      collectRequests(config),
-      readDisks(config, run).catch((error) => ({ items: [], ...describeFailure(error) })),
+      Promise.all(PARTS.filter((part) => on(part.id)).map((part) => probePart(part, config, run))),
+      collectDownloads(config, queues),
+      collectToday(config, queues),
+      on('qbittorrent') && (can('downloads') || can('network')) ? collectTransfer(config) : { transfer: null },
+      can('requests') && on('seerr') ? collectRequests(config) : NO_REQUESTS,
+      can('storage') ? readDisks(config, run).catch((error) => ({ items: [], ...describeFailure(error) })) : { items: [] },
       lanIp().catch(() => null),
-      collectLibraries(config),
-      mailbox ? mailbox().catch(() => null) : null,
+      can('requests') ? collectLibraries(config, on) : { movies: [], series: [] },
+      mailbox && can('requests') && on('bot') ? mailbox().catch(() => null) : null,
     ]);
     const tailscale = parts.find((part) => part.id === 'tailscale');
-    const { ip: tailscaleIp = null } = tailscale;
-    delete tailscale.ip;
+    let tailscaleIp = null;
+    if (tailscale) {
+      tailscaleIp = tailscale.ip ?? null;
+      delete tailscale.ip;
+    } else {
+      try {
+        tailscaleIp = pickTailscaleIp(interfaces());
+      } catch {
+        tailscaleIp = null;
+      }
+    }
+    // Without "control", no part offers its stop and start buttons.
+    if (!can('control')) for (const part of parts) part.control = null;
     return {
       generatedAt: new Date().toISOString(),
       network: { lanIp: lan, tailscaleIp },
@@ -778,7 +897,7 @@ export function createCollector(config, { run = runCommand, lanIp = detectLanIp,
       requests: requests.error
         ? requests
         : waitingInMailbox(waiting, waitingInArrs(libraries, withoutDownloading(requests, downloads), downloads), downloads),
-      paused: readPausedHashes(config.pauseFile).length > 0,
+      paused: on('qbittorrent') && can('pauseDownloads') ? readPausedHashes(config.pauseFile).length > 0 : false,
       disks,
     };
   };
@@ -1325,9 +1444,12 @@ export function createRequestRemover(
     jellyfinKeyFile = JELLYFIN_KEY_FILE,
     roots = REQUEST_ROOTS,
     takenRetries = 3,
+    features = () => resolveFeatures(null),
   } = {},
 ) {
   const confirmations = new Map();
+  const isOn = (server) => features().enabled.servers[server];
+  const OFF_NOTE = 'está apagado en Programas y funciones: no se puede revisar este pedido.';
   let busy = false;
 
   async function call(url, { method = 'GET', headers = {}, body } = {}) {
@@ -1456,7 +1578,9 @@ export function createRequestRemover(
   async function buildPlan(id) {
     const ref = parseRequestId(id);
     if (!ref) throw new NotARequest('Ese pedido no existe');
-    const plan = { id, title: null, kind: ref.kind, mailbox: null, seerr: null, arr: null, notes: [] };
+    const plan = { id, title: null, kind: ref.kind, mailbox: null, seerr: null, arr: null, notes: [], jellyfin: isOn('jellyfin') };
+    if (ref.origin === 'seerr' && !isOn('seerr')) throw new NotARequest(`Seerr ${OFF_NOTE}`);
+    if (ref.mailboxId && !isOn('bot')) throw new NotARequest(`El bot de Telegram ${OFF_NOTE}`);
     if (ref.origin === 'seerr') {
       const request = await seerr(`/request/${ref.seerrId}`);
       if (!request) throw new NotARequest('Ese pedido ya no está en Seerr');
@@ -1466,7 +1590,7 @@ export function createRequestRemover(
       plan.kind = ref.kind;
       plan.seerr = { id: ref.seerrId };
     }
-    if (ref.origin === 'cola') {
+    if (ref.origin === 'cola' && isOn('seerr')) {
       // Si vino de Seerr, su pedido también se borra.
       const page = await seerr('/request?take=100&skip=0&filter=all&sort=added');
       const match = (page?.results ?? []).find(
@@ -1477,6 +1601,8 @@ export function createRequestRemover(
     if (ref.mailboxId) plan.mailbox = { kind: ref.kind, id: ref.mailboxId, tmdbId: ref.tmdbId };
     // Lo que viene de Telegram o de la cola solo existe como pedido en Radarr o Sonarr: ahí la comprobación es estricta.
     const strict = (ref.origin === 'telegram' && !ref.mailboxId) || ref.origin === 'cola';
+    const arrName = ref.kind === 'tv' ? 'Sonarr' : 'Radarr';
+    if (!isOn(arrName.toLowerCase())) throw new NotARequest(`${arrName} ${OFF_NOTE}`);
     const part = ref.kind === 'tv' ? await seriesPart(ref, strict) : await moviePart(ref, strict);
     if (strict && !part) throw new NotARequest('Ya no está en Radarr ni en Sonarr');
     if (part?.skipped) plan.notes.push(part.skipped);
@@ -1500,7 +1626,7 @@ export function createRequestRemover(
         steps.push(`Borrar de ${program} ${a.files.length === 1 ? 'el episodio pedido' : `los ${a.files.length} episodios pedidos`} y dejar de buscar los que faltan`);
         steps.push(`Se conservan ${a.keptFiles === 1 ? '1 episodio que ya estaba' : `${a.keptFiles} episodios que ya estaban`} en la biblioteca`);
       }
-      steps.push('Pedirle a Jellyfin que revise la biblioteca');
+      if (plan.jellyfin) steps.push('Pedirle a Jellyfin que revise la biblioteca');
     }
     return { title: plan.title, steps, files: plan.arr?.files ?? [], notes: plan.notes, deletesFiles: Boolean(plan.arr?.files.length) };
   }
@@ -1601,7 +1727,7 @@ export function createRequestRemover(
       const program = arrPart.source === 'radarr' ? 'Radarr' : 'Sonarr';
       const done = await step(`No se pudo terminar en ${program}`, async () => results.push(...(await removeFromArr(arrPart))));
       if (!done) return results;
-      results.push(await refreshJellyfin());
+      if (plan.jellyfin) results.push(await refreshJellyfin());
     }
     return results;
   }
@@ -1937,8 +2063,12 @@ export function createLibrary(
     ttlMs = LIBRARY_TTL_MS,
     minRefreshMs = LIBRARY_MIN_REFRESH_MS,
     recentDays = RECENT_DAYS,
+    features = () => resolveFeatures(null),
   } = {},
 ) {
+  const isOn = (server) => features().enabled.servers[server];
+  // A program that is off is not read: its part comes back empty, as if it had nothing.
+  const ifOn = (server, read) => (isOn(server) ? read() : Promise.resolve(null));
   let cache = null;
   let cachedAt = -Infinity;
   let inFlight = null;
@@ -2108,7 +2238,12 @@ export function createLibrary(
 
   async function collect() {
     const since = new Date(now() - recentDays * 24 * 60 * 60 * 1000).toISOString();
-    const [radarr, sonarr, seerr, jellyfin] = await Promise.allSettled([readRadarr(since), readSonarr(), readSeerr(), readJellyfin()]);
+    const [radarr, sonarr, seerr, jellyfin] = await Promise.allSettled([
+      ifOn('radarr', () => readRadarr(since)),
+      ifOn('sonarr', readSonarr),
+      ifOn('seerr', readSeerr),
+      ifOn('jellyfin', readJellyfin),
+    ]);
     const errors = [];
     const fail = (source, name, result, extra = '') => errors.push({ source, name, message: `${result.reason?.message || 'No se pudo leer'}${extra}` });
     if (radarr.status === 'rejected') fail('radarr', 'Radarr', radarr, ': faltan las películas');
@@ -2211,6 +2346,7 @@ export function createLibrary(
 
   /** Subtítulos según Bazarr. Si no responde, se dice y el resto del panel se muestra igual. */
   async function subtitles(read) {
+    if (!isOn('bazarr')) return { ok: false, off: true, error: 'Bazarr está apagado en Programas y funciones: los subtítulos son los que trae el archivo' };
     try {
       const body = await read();
       return { ok: true, ...body };
@@ -2364,6 +2500,8 @@ export function createLibrary(
     },
 
     async details(kind, id, { files } = {}) {
+      const program = kind === 'movie' ? 'Radarr' : 'Sonarr';
+      if (!isOn(program.toLowerCase())) return [404, { error: `${program} está apagado en Programas y funciones` }];
       try {
         return kind === 'movie' ? await movieDetails(id) : await seriesDetails(id, files);
       } catch (error) {
@@ -2434,9 +2572,10 @@ function readJsonBody(req, limit = 16 * 1024) {
 
 export function createApp(
   collect,
-  { allowedOrigins, act = null, auth = null, downloads = null, requests = null, imports = null, jellyfin = null, library = null },
+  { allowedOrigins, act = null, auth = null, downloads = null, requests = null, imports = null, jellyfin = null, library = null, features = null },
 ) {
   let inFlight = null;
+  const FEATURE_OFF = { error: 'Esa función está apagada en Settings → Programas y funciones', code: 'feature-off' };
 
   // Dos pedidos simultáneos comparten la misma consulta a los programas.
   function collectShared() {
@@ -2449,6 +2588,10 @@ export function createApp(
   async function handle(req, res, pathname, kind, origin, searchParams) {
     const isLocal = kind === 'local';
     const post = req.method === 'POST';
+    // What the user chose: a function or a program that is off answers as off, without touching anything.
+    const chosen = features ? features.read() : null;
+    const functionOff = (id) => Boolean(chosen) && !chosen.enabled.functions[id];
+    const serverOff = (id) => Boolean(chosen) && chosen.enabled.servers[id] === false;
 
     // Sin sesión, desde la red: lo justo para emparejar, reconocer a la PC e iniciar sesión.
     if (auth && post && pathname === '/api/pair/start') return sendJson(res, ...auth.pairStart(await readJsonBody(req)));
@@ -2467,6 +2610,12 @@ export function createApp(
       const rename = /^\/api\/setup\/devices\/([a-f0-9]+)\/rename$/.exec(pathname);
       if (post && rename) return sendJson(res, ...auth.renameDevice(rename[1], await readJsonBody(req)));
       if (post && pathname === '/api/setup/jellyfin-key' && jellyfin) return sendJson(res, ...(await jellyfin.saveKey(await readJsonBody(req))));
+      if (post && pathname === '/api/setup/features' && features) {
+        const saved = features.save(await readJsonBody(req));
+        // Library is rebuilt with the new choice, and the next status already uses it.
+        if (saved[0] === 200) library?.invalidate();
+        return sendJson(res, ...saved);
+      }
       return sendJson(res, 404, { error: 'No existe' });
     }
 
@@ -2488,6 +2637,7 @@ export function createApp(
         return sendJson(res, 405, { error: 'Solo POST' });
       }
       if (origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
+      if (functionOff('control') || serverOff(actionRoute[1])) return sendJson(res, 403, FEATURE_OFF);
       const { status, ...body } = await act(actionRoute[1], actionRoute[2], {
         remoteAddress: req.socket.remoteAddress,
       });
@@ -2499,6 +2649,7 @@ export function createApp(
     if (requestRoute && requests && auth) {
       if (!post) return sendJson(res, 405, { error: 'Solo POST' });
       if (origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
+      if (functionOff('deleteRequests')) return sendJson(res, 403, FEATURE_OFF);
       const body = await readJsonBody(req);
       if (requestRoute[2] === 'plan') {
         const [status, verdict] = auth.verifyAdmin(body);
@@ -2513,6 +2664,7 @@ export function createApp(
 
     // Jellyfin: leer con la sesión de siempre; autorizar un código o desconectar, además con la contraseña del panel.
     if (jellyfin && pathname.startsWith('/api/jellyfin')) {
+      if (functionOff('jellyfin')) return sendJson(res, 403, FEATURE_OFF);
       if (req.method === 'GET' && pathname === '/api/jellyfin') return sendJson(res, ...(await jellyfin.overview()));
       if (!post) return sendJson(res, 405, { error: 'Solo POST' });
       if (origin === undefined || !auth) return sendJson(res, 403, { error: 'Origen no permitido' });
@@ -2527,6 +2679,7 @@ export function createApp(
 
     // Library: solo lectura, con la sesión de siempre. Borrar algo de acá pasa por /api/requests/<id>/plan y /delete.
     if (library && pathname.startsWith('/api/library')) {
+      if (functionOff('library')) return sendJson(res, 403, FEATURE_OFF);
       if (req.method !== 'GET') {
         res.setHeader('Allow', 'GET');
         return sendJson(res, 405, { error: 'Solo GET' });
@@ -2544,6 +2697,7 @@ export function createApp(
     if (importRoute && imports) {
       if (!post) return sendJson(res, 405, { error: 'Solo POST' });
       if (!isLocal || origin === undefined) return sendJson(res, 403, { error: 'Solo desde la app de la PC' });
+      if (functionOff('manualImport') || serverOff(importRoute[1])) return sendJson(res, 403, FEATURE_OFF);
       const [, source, downloadId, step] = importRoute;
       return sendJson(res, ...(await (step === 'plan' ? imports.plan(source, downloadId) : imports.run(source, downloadId))));
     }
@@ -2552,6 +2706,7 @@ export function createApp(
     if (downloadsRoute && downloads) {
       if (!post) return sendJson(res, 405, { error: 'Solo POST' });
       if (origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
+      if (functionOff('pauseDownloads')) return sendJson(res, 403, FEATURE_OFF);
       const { status, ...body } = await downloads(downloadsRoute[1]);
       return sendJson(res, status, status === 404 ? { error: 'No existe' } : body);
     }
@@ -2562,7 +2717,8 @@ export function createApp(
       return sendJson(res, 405, { error: 'Solo GET' });
     }
     // Quién es el administrador, para nombrarlo al pedir su contraseña y para obligar a configurarlo en la PC.
-    return sendJson(res, 200, { ...(await collectShared()), admin: auth ? auth.adminInfo() : null });
+    // `features` too: Windows and Android show only what was chosen, and the first-run wizard knows if it was chosen.
+    return sendJson(res, 200, { ...(await collectShared()), admin: auth ? auth.adminInfo() : null, ...(chosen ? { features: chosen } : {}) });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -2612,15 +2768,17 @@ export function listen(server, host, port) {
 
 // Se inicia solo al ejecutarlo; los tests importan este archivo sin abrir el puerto.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const server = createApp(createCollector(DEFAULT_CONFIG, { mailbox: createMailboxReader() }), {
+  const features = createFeatures();
+  const server = createApp(createCollector(DEFAULT_CONFIG, { mailbox: createMailboxReader(), features: features.read }), {
     allowedOrigins: ALLOWED_ORIGINS,
     act: createController(DEFAULT_CONFIG),
     auth: createAuth(),
     downloads: createDownloadControl(DEFAULT_CONFIG),
-    requests: createRequestRemover(DEFAULT_CONFIG),
+    requests: createRequestRemover(DEFAULT_CONFIG, { features: features.read }),
     imports: createImporter(DEFAULT_CONFIG),
     jellyfin: createJellyfin(DEFAULT_CONFIG),
-    library: createLibrary(DEFAULT_CONFIG),
+    library: createLibrary(DEFAULT_CONFIG, { features: features.read }),
+    features,
   });
   try {
     await listen(server, HOST, PORT);

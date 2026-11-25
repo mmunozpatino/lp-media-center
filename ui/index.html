@@ -2507,6 +2507,61 @@
         }
       }
 
+      .gate.wide {
+        max-width: 720px;
+      }
+
+      .feature-picker h3 {
+        margin: 16px 0 8px;
+        font-size: 14px;
+      }
+
+      .feature-picker h3:first-child {
+        margin-top: 4px;
+      }
+
+      .feature-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 8px;
+      }
+
+      .feature-option {
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        cursor: pointer;
+      }
+
+      .feature-option input {
+        width: 18px;
+        height: 18px;
+        margin: 1px 0 0;
+        flex: none;
+        accent-color: var(--purple, #9b5cff);
+      }
+
+      .feature-option.read-only {
+        cursor: default;
+      }
+
+      .feature-text {
+        display: grid;
+        gap: 2px;
+      }
+
+      .feature-hint {
+        color: var(--gold, #d6ad55);
+        font-size: 12px;
+      }
+
+      .feature-hint:empty {
+        display: none;
+      }
+
       .theme-picker {
         display: flex;
         flex-wrap: wrap;
@@ -3369,6 +3424,10 @@
               </article>
             </div>
             <div class="settings-block">
+              <div class="view-title settings-sub"><h2>Programas y funciones</h2><span id="features-meta" class="muted small"></span></div>
+              <div id="features"></div>
+            </div>
+            <div class="settings-block">
               <div class="view-title settings-sub"><h2>Versión</h2></div>
               <article class="card version-card">
                 <div class="version-row">
@@ -3586,7 +3645,7 @@
       const HOME_JELLYFIN_MS = 60000;
 
       async function loadJellyfin() {
-        if (jellyfinLoading || !pcHost) return;
+        if (jellyfinLoading || !pcHost || !functionOn(lastStatus?.features, 'jellyfin')) return;
         jellyfinLoading = true;
         try {
           const response = await apiRequest(pcHost, '/api/jellyfin', { timeoutMs: 20000 });
@@ -3818,6 +3877,7 @@
       // de mostrar nada, y la confirmación dice exactamente qué se borra, archivos incluidos. Qué es un pedido lo decide
       // el backend, nunca esta pantalla.
       function deleteButton(id, title) {
+        if (!functionOn(lastStatus?.features, 'deleteRequests')) return null;
         const button = el('button', 'icon-button delete-request', icon('trash', 16));
         button.type = 'button';
         button.title = 'Borrar pedido';
@@ -3917,7 +3977,7 @@
        * Windows: el backend lo rechaza desde la red.
        */
       function importButton(item) {
-        if (isMobile || item.trackedState !== 'importBlocked' || !item.downloadId) return null;
+        if (isMobile || item.trackedState !== 'importBlocked' || !item.downloadId || !functionOn(lastStatus?.features, 'manualImport')) return null;
         const button = actionButton('Importar…', async () => {
           const route = `/api/imports/${item.source}/${encodeURIComponent(item.downloadId)}`;
           button.disabled = true;
@@ -4442,6 +4502,75 @@
         bot: 'Recibe pedidos por Telegram',
         tailscale: 'Conecta con la PC cuando estás fuera de casa',
       };
+
+      // Programs and functions the user can choose (first-run wizard and Settings). The rules for what is actually on
+      // live in the backend (FUNCTIONS in backend/server.js); `needs` here is only for the hint next to each option.
+      const SERVER_CHOICES = [
+        { id: 'jellyfin', name: 'Jellyfin' },
+        { id: 'radarr', name: 'Radarr' },
+        { id: 'sonarr', name: 'Sonarr' },
+        { id: 'prowlarr', name: 'Prowlarr' },
+        { id: 'qbittorrent', name: 'qBittorrent' },
+        { id: 'bazarr', name: 'Bazarr' },
+        { id: 'seerr', name: 'Seerr' },
+        { id: 'bot', name: 'Bot de Telegram' },
+        { id: 'tailscale', name: 'Tailscale' },
+      ];
+
+      const FUNCTION_CHOICES = [
+        { id: 'control', name: 'Prender y apagar programas', text: 'Los botones de cada programa y "Apagar todo" / "Prender todo".', needs: [], anyServer: true },
+        { id: 'downloads', name: 'Descargas', text: 'Qué se está bajando, en la sección Downloads.', needs: ['radarr', 'sonarr'] },
+        { id: 'pauseDownloads', name: 'Pausar y reanudar descargas', text: 'El botón de Downloads que frena qBittorrent.', needs: ['qbittorrent'], requires: ['downloads'] },
+        { id: 'manualImport', name: 'Importar a mano', text: 'Para descargas trabadas, solo en la app de la PC.', needs: ['radarr', 'sonarr'], requires: ['downloads'] },
+        { id: 'requests', name: 'Pedidos', text: 'Lo pedido que todavía no llegó, en la sección Requests.', needs: ['seerr', 'radarr', 'sonarr', 'bot'] },
+        { id: 'deleteRequests', name: 'Borrar pedidos', text: 'La papelera, con la contraseña de administrador.', needs: ['radarr', 'sonarr'] },
+        { id: 'library', name: 'Library', text: 'Lo que ya se bajó: recientes y biblioteca.', needs: ['radarr', 'sonarr'] },
+        { id: 'jellyfin', name: 'Sección Jellyfin', text: 'Usuarios, dispositivos y acceso rápido.', needs: ['jellyfin'] },
+        { id: 'storage', name: 'Discos', text: 'Cuánto espacio queda, en la sección Storage.', needs: [] },
+        { id: 'network', name: 'Red', text: 'IP de la PC y de Tailscale, en la sección Network.', needs: [] },
+      ];
+
+      /** Which function each view needs. Overview, Services, Celulares and Settings are always there. */
+      const VIEW_FUNCTION = { downloads: 'downloads', requests: 'requests', library: 'library', storage: 'storage', network: 'network', jellyfin: 'jellyfin' };
+
+      // Without `features` (a PC backend older than this), everything counts as on.
+      const functionOn = (features, id) => features?.enabled?.functions?.[id] !== false;
+      const serverOn = (features, id) => features?.enabled?.servers?.[id] !== false;
+
+      function viewVisible(features, view) {
+        if (view === 'services') return SERVER_CHOICES.some((server) => serverOn(features, server.id));
+        const needed = VIEW_FUNCTION[view];
+        return !needed || functionOn(features, needed);
+      }
+
+      /** Why a chosen function stays off with this choice, or null. `choice` is { servers, functions } of booleans. */
+      function functionBlockedReason(choice, id) {
+        const rule = FUNCTION_CHOICES.find((option) => option.id === id);
+        if (!rule) return null;
+        const missing = (rule.requires ?? []).filter((other) => choice.functions[other] === false || functionBlockedReason(choice, other));
+        if (missing.length) {
+          const names = missing.map((other) => FUNCTION_CHOICES.find((option) => option.id === other)?.name ?? other);
+          return 'Necesita ' + names.join(' y ');
+        }
+        if (rule.anyServer) return SERVER_CHOICES.some((server) => choice.servers[server.id] !== false) ? null : 'Necesita algún programa';
+        if (!rule.needs.length || rule.needs.some((server) => choice.servers[server] !== false)) return null;
+        const names = rule.needs.map((server) => SERVER_CHOICES.find((option) => option.id === server)?.name ?? server);
+        return 'Necesita ' + (names.length > 1 ? names.slice(0, -1).join(', ') + ' o ' + names.at(-1) : names[0]);
+      }
+
+      function featuresSummary(features) {
+        const servers = SERVER_CHOICES.filter((server) => serverOn(features, server.id)).length;
+        const functions = FUNCTION_CHOICES.filter((option) => functionOn(features, option.id)).length;
+        return `${servers} de ${SERVER_CHOICES.length} programas · ${functions} de ${FUNCTION_CHOICES.length} funciones`;
+      }
+
+      /** The choice as it was saved, or everything on. */
+      function featureChoiceOf(features) {
+        const choice = { servers: {}, functions: {} };
+        for (const server of SERVER_CHOICES) choice.servers[server.id] = features?.selected?.servers?.[server.id] !== false;
+        for (const option of FUNCTION_CHOICES) choice.functions[option.id] = features?.selected?.functions?.[option.id] !== false;
+        return choice;
+      }
 
       const number = (value, digits) =>
         value.toLocaleString('es-AR', { minimumFractionDigits: digits, maximumFractionDigits: digits });
@@ -5183,6 +5312,7 @@
           spark,
         );
         card.type = 'button';
+        card.dataset.view = view;
         tinted(card, color);
         card.addEventListener('click', () => showView(view));
         return card;
@@ -5193,7 +5323,9 @@
         const usage = status ? storageUsage(status.disks.items) : null;
         const today = status ? downloadsToday(status.downloads) : { value: NO_DATA, note: null };
         const pending = status && !status.requests.error ? String(status.requests.total) : NO_DATA;
-        $('metrics').replaceChildren(
+        const features = status?.features;
+        // Only the cards of views that are on; Overview keeps the rest.
+        const cards = [
           metricCard({
             key: 'services',
             iconName: 'circle-check',
@@ -5235,7 +5367,8 @@
             view: 'storage',
             spark: sparkline(samples('storage'), 'gold', { minSpan: 2 }),
           }),
-        );
+        ];
+        $('metrics').replaceChildren(...cards.filter((card) => viewVisible(features, card.dataset.view)));
       }
 
       function serviceTile(part) {
@@ -5444,11 +5577,12 @@
       function renderMobileOverview(status) {
         $('health').hidden = false;
         $('health').replaceChildren(healthCard(status.parts));
-        const quick = homeQuickPanel();
-        const network = networkPanel(status);
+        const quick = functionOn(status.features, 'jellyfin') ? homeQuickPanel() : null;
+        const network = functionOn(status.features, 'network') ? networkPanel(status) : null;
         const panels = $('panels');
-        if (panels.firstChild === quick && panels.children.length === 2) panels.lastChild.replaceWith(network);
-        else panels.replaceChildren(quick, network);
+        if (quick && network && panels.firstChild === quick && panels.children.length === 2) panels.lastChild.replaceWith(network);
+        else if (quick && !network && panels.firstChild === quick && panels.children.length === 1) return;
+        else panels.replaceChildren(...[quick, network].filter(Boolean));
       }
 
       function renderOverview(status) {
@@ -5459,11 +5593,14 @@
         }
         $('monitored').textContent = servicesMonitored(status.parts);
         $('room').replaceChildren(...status.parts.map(serviceTile));
+        const features = status.features;
         $('panels').replaceChildren(
-          storagePanel(status.disks),
-          downloadPanel(status),
-          queuePanel(status.requests, seerrPart()?.state !== 'down'),
-          networkPanel(status),
+          ...[
+            functionOn(features, 'storage') ? storagePanel(status.disks) : null,
+            functionOn(features, 'downloads') ? downloadPanel(status) : null,
+            functionOn(features, 'requests') ? queuePanel(status.requests, seerrPart()?.state !== 'down') : null,
+            functionOn(features, 'network') ? networkPanel(status) : null,
+          ].filter(Boolean),
         );
       }
 
@@ -5574,7 +5711,7 @@
       }
 
       function renderDownloads(container, downloads, paused = false) {
-        const nodes = [pauseCard(paused)];
+        const nodes = functionOn(lastStatus?.features, 'pauseDownloads') ? [pauseCard(paused)] : [];
         if (downloads.errors.length) {
           nodes.push(issueList(downloads.errors.map((error) => `No se pudo leer la cola de ${error.name}: ${error.message}`), true));
         }
@@ -5586,7 +5723,7 @@
               'div',
               'empty',
               el('p', null, 'No se está bajando nada.'),
-              el('p', 'muted small', 'Solo se ven las colas de Radarr y Sonarr: lo agregado a mano en qBittorrent no aparece.'),
+              el('p', 'muted small', `Solo se ven las colas de ${['radarr', 'sonarr'].filter((id) => serverOn(lastStatus?.features, id)).map((id) => (id === 'radarr' ? 'Radarr' : 'Sonarr')).join(' y ')}: lo agregado a mano en qBittorrent no aparece.`),
             ),
           );
         }
@@ -5660,7 +5797,7 @@
 
       /** Trae la foto si no hay o pasó un minuto. `force`: la pidió la usuaria, o se acaba de borrar algo. */
       async function loadLibrary({ force = false } = {}) {
-        if (libraryLoading || !pcHost) return;
+        if (libraryLoading || !pcHost || !functionOn(lastStatus?.features, 'library')) return;
         if (!force && libraryData && Date.now() - libraryLoadedAt < LIBRARY_RELOAD_MS) return;
         libraryLoading = true;
         if (!libraryData) renderLibrary();
@@ -5820,6 +5957,7 @@
 
       /** Abre el título en la web de Jellyfin, con la dirección que esté usando la app. Si Jellyfin no lo tiene, su búsqueda. */
       function jellyfinItemButton(entry) {
+        if (!serverOn(lastStatus?.features, 'jellyfin')) return null;
         const part = lastStatus?.parts?.find((candidate) => candidate.id === 'jellyfin');
         const found = Boolean(entry.jellyfinId && libraryData?.jellyfin?.serverId);
         const button = libraryIconButton('arrow-up-right', found ? 'Abrir en Jellyfin' : 'Buscar en Jellyfin', () =>
@@ -5878,7 +6016,7 @@
         if (resolutions.length) row('Video', resolutions.slice(0, 3).join(', '));
         const audio = languageList(files.flatMap((file) => (file.audio?.length ? file.audio : file.languages ?? [])));
         row('Audio', audio.join(', ') || 'Sin datos');
-        const subtitles = [el('span', details.subtitles?.ok ? null : 'lib-failed', subtitlesText(details.subtitles) ?? NO_DATA)];
+        const subtitles = [el('span', details.subtitles?.ok || details.subtitles?.off ? null : 'lib-failed', subtitlesText(details.subtitles) ?? NO_DATA)];
         if (details.subtitles?.ok && details.subtitles.missing?.length) {
           subtitles.push(el('div', 'muted', 'Bazarr todavía busca: ' + languageList(details.subtitles.missing.map((language) => language.code ?? language.name)).join(', ')));
         }
@@ -6039,6 +6177,8 @@
       const MORE_VIEWS = ['library', 'storage', 'network', 'jellyfin', 'devices', 'settings'];
 
       function showView(name) {
+        // A view that is off in "Programas y funciones" is not opened: Overview instead.
+        if (!viewVisible(lastStatus?.features, name)) name = 'overview';
         for (const view of document.querySelectorAll('.view')) view.hidden = view.id !== `view-${name}`;
         for (const item of document.querySelectorAll('.nav-item')) {
           if (item.dataset.view === name) item.setAttribute('aria-current', 'page');
@@ -6309,7 +6449,22 @@
         }
       }
 
+      /** Shows only what was chosen in "Programas y funciones": menu entries, buttons and the Settings section. */
+      function applyFeatures(features) {
+        for (const item of document.querySelectorAll('.nav-item[data-view]')) {
+          const view = item.dataset.view;
+          if (view === 'services' || view in VIEW_FUNCTION) item.hidden = !viewVisible(features, view);
+        }
+        const control = functionOn(features, 'control');
+        $('stop-all').hidden = !control;
+        $('start-all').hidden = !control;
+        $('open-seerr').hidden = !serverOn(features, 'seerr');
+        renderFeatureSettings(features);
+        if (!viewVisible(features, document.body.dataset.view)) showView('overview');
+      }
+
       function render(status) {
+        applyFeatures(status.features);
         recordSamples(status);
         renderOverview(status);
         renderDownloadsActivity(status);
@@ -6369,6 +6524,7 @@
       function showGate(...children) {
         hideSplash();
         gateOpen = true;
+        $('gate').classList.remove('wide');
         document.body.classList.add('gated');
         $('banner').hidden = true;
         $('content').hidden = true;
@@ -6688,6 +6844,114 @@
         return card;
       }
 
+      // --- Programas y funciones ---
+      // What the app monitors and shows. It is chosen in the PC app (first-run wizard and Settings) and saved by the
+      // backend in ~/.lp-media-center/features.json; phones and tablets take it from the PC, read only.
+      let featuresEditing = false;
+
+      /** Checkboxes for programs and functions. `choice` changes with them; read only on the phone. */
+      function featurePicker(features, { readOnly = false } = {}) {
+        const choice = featureChoiceOf(features);
+        const hints = new Map();
+        const updateHints = () => {
+          for (const [id, hint] of hints) hint.textContent = choice.functions[id] ? (functionBlockedReason(choice, id) ?? '') : '';
+        };
+        const option = (group, item, text) => {
+          const input = el('input');
+          input.type = 'checkbox';
+          input.checked = choice[group][item.id];
+          input.disabled = readOnly;
+          input.addEventListener('change', () => {
+            choice[group][item.id] = input.checked;
+            updateHints();
+          });
+          const hint = el('span', 'feature-hint');
+          if (group === 'functions') hints.set(item.id, hint);
+          return el(
+            'label',
+            readOnly ? 'feature-option read-only' : 'feature-option',
+            input,
+            el('span', 'feature-text', el('strong', null, item.name), text ? el('span', 'muted small', text) : null, hint),
+          );
+        };
+        const node = el(
+          'div',
+          'feature-picker',
+          el('h3', null, 'Programas que vigila la app'),
+          el('div', 'feature-grid', ...SERVER_CHOICES.map((server) => option('servers', server, PART_PURPOSE[server.id]))),
+          el('h3', null, 'Funciones que se ven y se usan'),
+          el('div', 'feature-grid', ...FUNCTION_CHOICES.map((item) => option('functions', item, item.text))),
+        );
+        updateHints();
+        return { node, choice };
+      }
+
+      /** Settings: on the PC, the same checkboxes as the first time, with Guardar; on the phone, read only. */
+      function renderFeatureSettings(features) {
+        if (featuresEditing) return;
+        $('features-meta').textContent = features ? featuresSummary(features) : '';
+        if (!features) {
+          $('features').replaceChildren(el('article', 'card', el('p', 'muted', 'La app de la PC es de una versión anterior: se ve todo.')));
+          return;
+        }
+        const picker = featurePicker(features, { readOnly: isMobile });
+        if (isMobile) {
+          $('features').replaceChildren(
+            el('article', 'card', el('p', 'muted small', 'Se cambia desde la app de la PC, en Settings. Lo apagado no aparece en ningún dispositivo.'), picker.node),
+          );
+          return;
+        }
+        const error = el('p', 'form-error');
+        // While a box is being changed, the 15-second refresh does not redraw the form.
+        picker.node.addEventListener('change', () => {
+          featuresEditing = true;
+        });
+        const save = actionButton('Guardar', async () => {
+          await runForm(save, error, async () => {
+            await setupRequest('/api/setup/features', picker.choice);
+            notify('Programas y funciones guardados', 'green');
+            featuresEditing = false;
+            await refresh();
+          }, 'Guardando…');
+        }, true);
+        const cancel = actionButton('Descartar cambios', () => {
+          featuresEditing = false;
+          renderFeatureSettings(lastStatus?.features);
+        });
+        $('features').replaceChildren(
+          el(
+            'article',
+            'card',
+            el('p', 'muted small', 'Lo que no elijas no aparece en la app, ni acá ni en los celulares, y la PC no lo consulta. No desinstala ni frena ningún programa.'),
+            picker.node,
+            el('div', 'row-actions', save, cancel),
+            error,
+          ),
+        );
+      }
+
+      /** First time on this PC, before the administrator: what to monitor and what to show. */
+      function showFeaturesWizard() {
+        $('summary').textContent = 'Primera vez en esta PC';
+        const picker = featurePicker(lastStatus?.features);
+        const error = el('p', 'form-error');
+        const next = actionButton('Continuar', async () => {
+          await runForm(next, error, async () => {
+            await setupRequest('/api/setup/features', picker.choice);
+            closeGate();
+            await refresh();
+          }, 'Guardando…');
+        }, true);
+        showGate(
+          el('h2', null, `Qué querés usar en ${PRODUCT_NAME}`),
+          el('p', 'muted', 'Marcá los programas de esta PC que querés que la app vigile y las funciones que querés ver. Lo que no marques no aparece, ni en la PC ni en los celulares, y la app no lo consulta. Lo podés cambiar cuando quieras en Settings → Programas y funciones.'),
+          picker.node,
+          el('div', 'row-actions', next),
+          error,
+        );
+        $('gate').classList.add('wide');
+      }
+
       // --- Administrador de la app ---
       // Usuario y contraseña con los que entran los celulares y que se piden para borrar pedidos, autorizar códigos de
       // Jellyfin y desconectar dispositivos. Sin administrador, la app de la PC no deja usar nada hasta crearlo. Desde la
@@ -6865,7 +7129,9 @@
           lastStatus = await fetchStatus();
           if (isMobile) await rememberNetwork(lastStatus.network);
           if (!isMobile && lastStatus.admin && !lastStatus.admin.configured) {
-            showAdminSetup();
+            // First time on this PC: first what to use, then the administrator. An update keeps everything on.
+            if (lastStatus.features && !lastStatus.features.configured) showFeaturesWizard();
+            else showAdminSetup();
             return;
           }
           render(lastStatus);
