@@ -220,6 +220,56 @@ no acepta `X-Emby-Token` ni `api_key`, solo `Authorization: MediaBrowser Token="
 reanudar no arranque lo frenado a mano. Requiere activar en qBittorrent "Omitir autenticación para clientes en localhost"; sin eso,
 el botón explica qué activar.
 
+**Programas y funciones (qué se vigila y qué se ve):** pedido de la usuaria el 2026-11-25.
+- **Código:** `createFeatures`, `resolveFeatures`, `cleanFeatureChoice`, `SERVER_IDS` y `FUNCTIONS` en `backend/server.js`;
+  tests en `test/features.test.js`.
+- **Dónde se guarda:** `~/.lp-media-center/features.json` (fuera de AppData), con `{ servers, functions, savedAt }`. Solo
+  acepta ids conocidos con `true` o `false`.
+- **Sin archivo o con archivo roto:** todo prendido, con `configured: false`, para que nadie pierda nada al actualizar. Lo
+  que no figura en el archivo cuenta como elegido, así lo nuevo llega prendido.
+- **Asistente de primer arranque, no página del instalador NSIS:** una página NSIS no sirve en Android y no se ve en las
+  actualizaciones con `/S`. Aparece en la app de la PC antes de "Creá el administrador", solo si no hay administrador ni
+  elección guardada.
+- **Cambiarlo después:** Settings, "Programas y funciones". Editable en la PC (Guardar y Descartar cambios); en el celular
+  solo se ve.
+- **`POST /api/setup/features`** con `{ servers, functions }`: como el resto de `/api/setup`, solo desde esta PC y con el
+  origen de la app. Al guardar descarta la foto de Library.
+- **`GET /api/status`** trae `features: { configured, selected: { servers, functions }, enabled: { servers, functions } }`.
+  `selected` es lo marcado; `enabled`, lo que de verdad queda prendido según las dependencias. Sin `features` (PC de versión
+  anterior), la interfaz muestra todo.
+- **Lo apagado no se consulta:** no se prueba el programa; no se leen las colas, las importaciones del día ni la velocidad de
+  qBittorrent; no se leen Seerr ni lo pendiente de Radarr y Sonarr, y sin el bot tampoco el buzón; no se leen los discos; no
+  se corre `tailscale.exe` (sin Tailscale, su IP sale de los adaptadores con `pickTailscaleIp`, para que el celular siga
+  encontrando la PC). Sin "Prender y apagar", cada parte llega con `control: null`. Library no lee Seerr, Jellyfin ni Bazarr
+  si están apagados; los subtítulos dicen que Bazarr está apagado (`off: true`).
+- **Rutas de lo apagado:** 403 con `code: 'feature-off'`, sin hacer nada: `/api/parts/<id>/…` (sin "Prender y apagar" o con
+  ese programa apagado), `/api/downloads/…`, `/api/imports/…`, `/api/requests/<id>/plan|delete`, `/api/jellyfin…` y
+  `/api/library…`.
+- **Borrar pedidos:** con Seerr o el bot apagados, rechaza sus pedidos con 409 sin tocar nada. Sin Seerr, el borrado desde
+  Downloads no busca el pedido en Seerr; sin Jellyfin, no le pide revisar la biblioteca. Esto entra en la huella del plan.
+- **Interfaz:** esconde entradas del menú, tarjetas de Overview, paneles, la papelera, "Importar…", la pausa, "Abrir Seerr",
+  "Abrir en Jellyfin" y "Apagar todo" / "Prender todo". Una vista apagada lleva a Overview. Overview, Celulares y Settings
+  están siempre; Services, si queda algún programa.
+- **Programas elegibles:** Jellyfin, Radarr, Sonarr, Prowlarr, qBittorrent, Bazarr, Seerr, Bot de Telegram (también decide si
+  se lee el buzón) y Tailscale.
+
+| Función (id) | Necesita |
+|---|---|
+| Prender y apagar programas (`control`) | algún programa |
+| Descargas (`downloads`) | Radarr o Sonarr |
+| Pausar y reanudar descargas (`pauseDownloads`) | qBittorrent y Descargas |
+| Importar a mano (`manualImport`) | Radarr o Sonarr, y Descargas |
+| Pedidos (`requests`) | Seerr, Radarr, Sonarr o el bot |
+| Borrar pedidos (`deleteRequests`) | Radarr o Sonarr |
+| Library (`library`) | Radarr o Sonarr |
+| Sección Jellyfin (`jellyfin`) | Jellyfin |
+| Discos (`storage`) | nada |
+| Red (`network`) | nada |
+
+- **Sin probar en real:** la interfaz en Electron y Android (asistente, Settings, menús escondidos, celular a 412 px); el
+  asistente en una instalación nueva (Windows Sandbox u otra PC: en esta ya hay administrador); la selección contra los
+  programas reales. Solo pasó por tests con programas simulados.
+
 **Pantalla:** diseño CineVault (dark cinematic) con barra lateral y vistas Overview, Services, Downloads, Requests, Library,
 Storage, Network, Jellyfin, Celulares y Settings. En celular, servicios de a dos por fila, como pidió la usuaria, sin descripción ni gráfica; descargas, pedidos y red de a uno. La barra de abajo flota y muestra Overview, Services, Downloads, Requests y "Más", que abre Library, Storage, Network, Jellyfin y Settings. Fuera de Overview, el estado general queda en una línea. Tema oscuro por defecto, o claro.
 - **Overview del celu (pedido de la usuaria el 2026-11-13):** distinta de la de Windows, que no cambia ni con la ventana angosta.
