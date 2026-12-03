@@ -53,6 +53,8 @@ en ejecución. Electron y Capacitor son la base de cada app; electron-builder y 
   y `disks`. Cada parte tiene `state`: `ok`, `warning`, `down` (no responde) o `error` (responde, pero no se pudo
   leer), y `control`, que es `null` si no se puede frenar ni levantar.
 - `POST /api/parts/<id>/stop` o `/start` responde `ok` y `message`. Solo se acepta con el `Origin` de la app.
+- `POST /api/parts/<radarr|sonarr|prowlarr>/update` y `GET` de la misma ruta: actualizar con el actualizador propio del
+  programa (ver "Actualizar Radarr, Sonarr y Prowlarr").
 - `GET /api/library` y `GET /api/library/<movie|tv>/<id>`: la sección Library (ver "Qué hace la app"). Solo GET, con la sesión de
   siempre desde la red.
 
@@ -215,6 +217,28 @@ no acepta `X-Emby-Token` ni `api_key`, solo `Authorization: MediaBrowser Token="
 - **Sin probar en real:** autorizar y desconectar. Que una clave de API autorice para otro usuario con `userId` sale del
   código de Jellyfin (las claves cuentan como administrador), sin comprobar. Si falla, se dice; no se guardan contraseñas de
   Jellyfin. Autorizar y desconectar se prueban en real solo si la usuaria lo pide en el momento.
+
+**Actualizar Radarr, Sonarr y Prowlarr:** pedido de la usuaria el 2026-12-02, porque veía en la app los avisos "New update is
+available". `createUpdater` en `backend/server.js`, tests al final de `test/backend.test.js` y de `test/ui.test.js`.
+- **Qué hay:** lee `/system/status`, `/config/host` (solo `updateMechanism`; el resto, que trae la clave, nunca sale del backend) y
+  `/update`, en segundo plano y como mucho cada 6 horas (antes si cambia la versión, o a los 15 min si falló o si el aviso
+  `UpdateCheck` del `/health` dice que hay una y la app no la tiene). `/update` de Radarr tardó 31 s una vez: nunca frena el estado.
+  Cada parte trae `update: { current, latest, major, releaseDate, canInstall, reason }` o `null`, y `updateJob`. Con la oferta en la
+  tarjeta, el aviso `UpdateCheck` se saca de `issues` (y deja de poner la parte en amarillo); en Overview la tile dice "Nueva versión".
+- **Por qué no se instalan solas:** al 2026-12-02 eran versiones mayores (Radarr 6 → 7, Prowlarr 2 → 3), y su actualización
+  automática las saltea a propósito ("Unable to install major update" en su registro). El pedido manda
+  `{ name: 'ApplicationUpdate', installMajorUpdate: <major> }`, como su web, y la confirmación avisa que es una versión grande.
+- **No se ofrece:** si `updateMechanism` no es `builtIn`, si la versión no es `installable`, o sin "Prender y apagar" (`reason` dice
+  por qué y la tarjeta lo muestra). Mismas protecciones que frenar y levantar: `Origin` de la app, la función `control` y el programa
+  prendido. Comparte el `busy` con `createController`: mientras se actualiza no se frena ni se prende.
+- **Seguimiento:** `POST` responde 202 con `job` (o 409 con el motivo, 502 si no responde). Fases `checking`, `updating`,
+  `restarting` (dos consultas seguidas sin respuesta), `starting`, `done` y `failed`, con `message` en español. Termina bien si
+  `system/status` responde una versión más nueva; mal si vuelve con la misma, si el comando queda `failed`/`aborted`/`cancelled`, o si
+  terminó y a los 3 minutos no se reinició. Si a los 10 minutos (o 3 caído) no responde, lo prende como el botón (`sc.exe start`) y
+  espera un minuto. El resultado queda 10 minutos. La interfaz lee `GET` cada 3 s mientras dura, también si se reabre a la mitad.
+- **Sin probar en real:** solo GET de lectura contra los programas de esta PC (vieron las dos versiones mayores, Sonarr al día). No se
+  mandó `ApplicationUpdate` a ninguno. Tampoco se comprobó que el actualizador, que corre como `LocalService`, pueda frenar y
+  prender su propio servicio en esta PC: si no puede, el backend lo prende al final.
 
 **Pausar descargas:** frena en qBittorrent lo que esté activo y guarda cuáles fueron en `~/.lp-media-center/pausa.json`, para que
 reanudar no arranque lo frenado a mano. Requiere activar en qBittorrent "Omitir autenticación para clientes en localhost"; sin eso,

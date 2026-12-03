@@ -8,11 +8,13 @@ import { after, before, describe, it } from 'node:test';
 
 import {
   DEFAULT_CONFIG,
+  compareVersions,
   createApp,
   createAuth,
   createCollector,
   createDownloadControl,
   createController,
+  createUpdater,
   firstExistingFile,
   isTailscaleAddress,
   listen,
@@ -21,6 +23,9 @@ import {
   pickLanIp,
   readBazarrApiKey,
   readSeerrApiKey,
+  pickUpdate,
+  resolveFeatures,
+  updateOffer,
   waitingInArrs,
   withoutDownloading,
 } from '../backend/server.js';
@@ -1414,5 +1419,296 @@ describe('pedidos que no pasaron por Seerr', () => {
     const result = waitingInArrs({ series }, none, { items: [{ mediaType: 'movie', tmdbId: 840 }] });
     assert.equal(result.items[0].kind, 'tv');
     assert.deepEqual(result.items[0].seasons, [1]);
+  });
+});
+
+describe('actualizar Radarr, Sonarr y Prowlarr', () => {
+  const ENTRIES = [
+    { version: '7.0.3.10918', installed: false, installable: true, latest: true, releaseDate: '2026-11-16T01:40:22Z' },
+    { version: '6.4.4.10685', installed: true, installable: false, latest: false },
+    { version: '6.3.0.10514', installed: false, installable: false, latest: false },
+  ];
+
+  /**
+   * A fake Radarr with its updater: `onCommand(state)` decides what happens after ApplicationUpdate.
+   * While `state.down` it cuts every connection, like a stopped service.
+   */
+  async function fakeArr({ apiVersion = 'v3', key = KEYS.radarr, version = '6.4.4.10685', entries = ENTRIES, mechanism = 'builtIn', health = [], onCommand = () => {}, commandStatus = 'started', commandMessage = '' } = {}) {
+    const state = { version, down: false, commands: [], hostReads: 0, commandStatus, commandMessage };
+    const server = http.createServer((req, res) => {
+      if (state.down) {
+        req.socket.destroy();
+        return;
+      }
+      if (req.headers['x-api-key'] !== key) {
+        res.writeHead(401).end();
+        return;
+      }
+      const reply = (json) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(json));
+      };
+      const base = `/api/${apiVersion}`;
+      if (req.url === `${base}/system/status`) return reply({ version: state.version });
+      if (req.url === `${base}/health`) return reply(health);
+      if (req.url === `${base}/queue` || req.url.startsWith(`${base}/queue?`)) return reply(emptyQueue);
+      if (req.url === `${base}/update`) return reply(entries);
+      if (req.url === `${base}/config/host`) {
+        state.hostReads += 1;
+        return reply({ updateMechanism: mechanism, apiKey: key, password: 'secreta' });
+      }
+      if (req.url === `${base}/command` && req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', () => {
+          state.commands.push(JSON.parse(body));
+          onCommand(state);
+          reply({ id: 41, name: 'ApplicationUpdate', status: 'queued' });
+        });
+        return undefined;
+      }
+      if (req.url === `${base}/command/41`) return reply({ id: 41, status: state.commandStatus, message: state.commandMessage });
+      res.writeHead(404).end();
+      return undefined;
+    });
+    await listen(server, '127.0.0.1', 0);
+    servers.push(server);
+    return { state, service: { url: `http://127.0.0.1:${server.address().port}`, port: server.address().port } };
+  }
+
+  const later = (ms, fn) => setTimeout(fn, ms);
+  const fast = { pollMs: 5, waitMs: 400, backWaitMs: 150, startWaitMs: 200 };
+
+  async function finished(updates, id) {
+    for (let i = 0; i < 400; i += 1) {
+      const [, body] = updates.status(id);
+      if (body.job?.finishedAt) return body.job;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('la actualización no terminó');
+  }
+
+  it('compara versiones y elige la más nueva sin instalar', () => {
+    assert.ok(compareVersions('7.0.3.10918', '6.4.4.10685') > 0);
+    assert.ok(compareVersions('4.0.9', '4.0.10') < 0);
+    assert.equal(compareVersions('1.2', '1.2.0'), 0);
+    assert.equal(pickUpdate(ENTRIES, '6.4.4.10685').version, '7.0.3.10918');
+    assert.equal(pickUpdate(ENTRIES, '7.0.3.10918'), null);
+    assert.equal(pickUpdate([{ version: '9.0.0', installed: true }], '1.0.0'), null);
+    assert.equal(pickUpdate('nada', '1.0.0'), null);
+  });
+
+  it('dice qué ofrecer y por qué no, según el mecanismo y si es instalable', () => {
+    const offer = updateOffer('Radarr', '6.4.4.10685', 'builtIn', ENTRIES);
+    assert.deepEqual(offer, {
+      current: '6.4.4.10685',
+      latest: '7.0.3.10918',
+      major: true,
+      releaseDate: '2026-11-16T01:40:22Z',
+      canInstall: true,
+      reason: null,
+    });
+    assert.equal(updateOffer('Sonarr', '4.0.19', 'BuiltIn', [{ version: '4.0.20', installable: true }]).major, false);
+    const docker = updateOffer('Radarr', '6.4.4.10685', 'docker', ENTRIES);
+    assert.equal(docker.canInstall, false);
+    assert.match(docker.reason, /docker/);
+    const blocked = updateOffer('Radarr', '6.4.4.10685', 'builtIn', [{ version: '7.0.0', installable: false }]);
+    assert.equal(blocked.canInstall, false);
+    assert.match(blocked.reason, /System → Updates/);
+    assert.equal(updateOffer('Radarr', '7.0.3.10918', 'builtIn', ENTRIES), null);
+  });
+
+  it('el estado trae la actualización y no repite el aviso de Radarr como problema', async () => {
+    const health = [{ source: 'UpdateCheck', type: 'warning', message: 'New update is available: v7.0.3.10918' }];
+    const radarr = await fakeArr({ health });
+    const prowlarr = await fakeArr({ apiVersion: 'v1', key: KEYS.prowlarr, version: '2.7.0', mechanism: 'docker', entries: [{ version: '3.1.0', installable: true }] });
+    const config = await buildConfig({ radarr: radarr.service, prowlarr: prowlarr.service });
+    const updates = createUpdater(config);
+    const collect = createCollector(config, { run: fakeRun(), lanIp: async () => null, updates });
+    await Promise.all([updates.refresh('radarr'), updates.refresh('prowlarr'), updates.refresh('sonarr')]);
+    const status = await collect();
+    const part = partOf(status, 'radarr');
+    assert.equal(part.state, 'ok');
+    assert.deepEqual(part.issues, []);
+    assert.equal(part.update.latest, '7.0.3.10918');
+    assert.equal(part.update.canInstall, true);
+    assert.equal(part.updateJob, null);
+    assert.equal(partOf(status, 'prowlarr').update.canInstall, false);
+    assert.match(partOf(status, 'prowlarr').update.reason, /docker/);
+    assert.equal(partOf(status, 'sonarr').update, null, 'sin versión más nueva');
+    assert.equal(partOf(status, 'bazarr').update, undefined, 'Bazarr no tiene este actualizador');
+    const body = JSON.stringify(status);
+    assert.ok(!body.includes('secreta') && !body.includes(KEYS.radarr), 'nada de /config/host sale del backend');
+    assert.ok(!body.includes('"source"'));
+  });
+
+  it('sin la función de prender y apagar, muestra la versión pero no deja actualizar', async () => {
+    const radarr = await fakeArr();
+    const config = await buildConfig({ radarr: radarr.service });
+    const updates = createUpdater(config);
+    const features = () => resolveFeatures({ servers: {}, functions: { control: false } });
+    await updates.refresh('radarr');
+    const status = await createCollector(config, { run: fakeRun(), lanIp: async () => null, updates, features })();
+    assert.equal(partOf(status, 'radarr').update.canInstall, false);
+    assert.match(partOf(status, 'radarr').update.reason, /Prender y apagar/);
+  });
+
+  it('actualiza: manda el pedido, espera que se caiga y que vuelva con la versión nueva', async () => {
+    const radarr = await fakeArr({
+      onCommand: (state) => {
+        later(30, () => (state.down = true));
+        later(90, () => Object.assign(state, { down: false, version: '7.0.3.10918' }));
+      },
+    });
+    const config = await buildConfig({ radarr: radarr.service });
+    const busy = new Set();
+    const updates = createUpdater(config, { ...fast, busy, run: async () => assert.fail('no hace falta prenderlo') });
+    const act = createController(config, { run: fakeRun(), busy, waitMs: 60, pollMs: 5 });
+    const [status, body] = await updates.start('radarr');
+    assert.equal(status, 202);
+    assert.equal(body.ok, true);
+    assert.equal(body.job.phase, 'updating');
+    assert.equal(body.job.to, '7.0.3.10918');
+    assert.deepEqual(radarr.state.commands, [{ name: 'ApplicationUpdate', installMajorUpdate: true }]);
+    assert.equal((await act('radarr', 'stop')).status, 409, 'no se frena mientras se actualiza');
+    assert.equal((await updates.start('radarr'))[0], 409, 'ni se pide dos veces');
+    const job = await finished(updates, 'radarr');
+    assert.equal(job.phase, 'done');
+    assert.equal(job.ok, true);
+    assert.equal(job.version, '7.0.3.10918');
+    assert.match(job.message, /Listo: Radarr quedó en la versión 7\.0\.3\.10918/);
+    assert.equal(busy.has('radarr'), false);
+  });
+
+  it('si no vuelve solo, lo prende como el botón de levantar', async () => {
+    const radarr = await fakeArr({ onCommand: (state) => later(20, () => (state.down = true)) });
+    const config = await buildConfig({ radarr: radarr.service });
+    const calls = [];
+    const run = async (file, args) => {
+      calls.push([file, ...args]);
+      if (file === 'sc.exe' && args[0] === 'start') Object.assign(radarr.state, { down: false, version: '7.0.3.10918' });
+      return '';
+    };
+    const updates = createUpdater(config, { ...fast, run });
+    await updates.start('radarr');
+    const job = await finished(updates, 'radarr');
+    assert.deepEqual(calls, [['sc.exe', 'start', 'Radarr']]);
+    assert.equal(job.ok, true);
+    assert.match(job.message, /hubo que prenderlo/);
+  });
+
+  it('si vuelve con la misma versión, lo dice', async () => {
+    const radarr = await fakeArr({
+      onCommand: (state) => {
+        later(20, () => (state.down = true));
+        later(80, () => (state.down = false));
+      },
+    });
+    const config = await buildConfig({ radarr: radarr.service });
+    const updates = createUpdater(config, fast);
+    await updates.start('radarr');
+    const job = await finished(updates, 'radarr');
+    assert.equal(job.phase, 'failed');
+    assert.match(job.message, /misma versión \(6\.4\.4\.10685\)/);
+  });
+
+  it('si el pedido falla sin reiniciarse, dice lo que respondió el programa', async () => {
+    const radarr = await fakeArr({
+      onCommand: (state) => later(20, () => Object.assign(state, { commandStatus: 'failed', commandMessage: 'Update package is not valid' })),
+    });
+    const config = await buildConfig({ radarr: radarr.service });
+    const updates = createUpdater(config, fast);
+    await updates.start('radarr');
+    const job = await finished(updates, 'radarr');
+    assert.equal(job.ok, false);
+    assert.match(job.message, /Radarr no pudo actualizarse \(dice: "Update package is not valid"\)/);
+  });
+
+  it('no pide nada si ya está al día, si no es instalable o si no usa su actualizador', async () => {
+    const cases = [
+      [{ version: '7.0.3.10918' }, /ya está en la última versión/],
+      [{ mechanism: 'external' }, /external/],
+      [{ entries: [{ version: '7.0.3.10918', installable: false }] }, /no se puede instalar sola/],
+    ];
+    for (const [options, message] of cases) {
+      const radarr = await fakeArr(options);
+      const config = await buildConfig({ radarr: radarr.service });
+      const updates = createUpdater(config, fast);
+      const [status, body] = await updates.start('radarr');
+      assert.equal(status, 409);
+      assert.match(body.message, message);
+      assert.deepEqual(radarr.state.commands, []);
+      assert.equal(updates.status('radarr')[1].job, null);
+    }
+  });
+
+  it('solo existe para Radarr, Sonarr y Prowlarr', async () => {
+    const updates = createUpdater(await buildConfig(), fast);
+    for (const id of ['bazarr', 'jellyfin', 'qbittorrent', 'seerr', '__proto__', 'constructor']) {
+      assert.equal((await updates.start(id))[0], 404, id);
+      assert.equal(updates.status(id)[0], 404, id);
+    }
+  });
+
+  describe('por HTTP', () => {
+    const ORIGIN = 'app://lp-media-center';
+    let base;
+    const asked = [];
+    let chosen = resolveFeatures(null);
+
+    before(async () => {
+      const server = createApp(async () => ({}), {
+        allowedOrigins: [ORIGIN],
+        features: { read: () => chosen },
+        updates: {
+          start: async (id) => {
+            asked.push(id);
+            return [202, { ok: true, message: 'Actualizando', job: { phase: 'updating' } }];
+          },
+          status: (id) => [200, { job: null, update: null, id }],
+        },
+      });
+      const address = await listen(server, '127.0.0.1', 0);
+      base = `127.0.0.1:${address.port}`;
+      servers.push(server);
+    });
+
+    const call = (pathname, headers = {}, method = 'POST') =>
+      new Promise((resolve, reject) => {
+        const req = http.request(`http://${base}${pathname}`, { method, headers }, (res) => {
+          let body = '';
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+    it('empieza solo con POST desde el origen de la app, como frenar y levantar', async () => {
+      asked.length = 0;
+      chosen = resolveFeatures(null);
+      assert.equal((await call('/api/parts/radarr/update', { Origin: ORIGIN })).status, 202);
+      assert.deepEqual(asked, ['radarr']);
+      asked.length = 0;
+      assert.equal((await call('/api/parts/radarr/update')).status, 403, 'sin Origin');
+      assert.equal((await call('/api/parts/radarr/update', { Origin: 'https://evil.example' })).status, 403);
+      assert.equal((await call('/api/parts/radarr/update', { Origin: ORIGIN }, 'DELETE')).status, 405);
+      assert.deepEqual(asked, []);
+      const read = await call('/api/parts/radarr/update', {}, 'GET');
+      assert.equal(read.status, 200);
+      assert.equal(JSON.parse(read.body).id, 'radarr');
+    });
+
+    it('con la función o el programa apagados, no hace nada', async () => {
+      asked.length = 0;
+      chosen = resolveFeatures({ servers: {}, functions: { control: false } });
+      assert.equal((await call('/api/parts/radarr/update', { Origin: ORIGIN })).status, 403);
+      chosen = resolveFeatures({ servers: { radarr: false }, functions: {} });
+      const response = await call('/api/parts/radarr/update', { Origin: ORIGIN });
+      assert.equal(response.status, 403);
+      assert.equal(JSON.parse(response.body).code, 'feature-off');
+      assert.deepEqual(asked, []);
+      chosen = resolveFeatures(null);
+    });
   });
 });

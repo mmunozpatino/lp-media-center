@@ -1992,7 +1992,9 @@
 
       .part-footer {
         display: flex;
+        flex-wrap: wrap;
         justify-content: flex-end;
+        gap: 8px;
         margin-top: 10px;
       }
 
@@ -2013,6 +2015,23 @@
 
       .action-result.failed {
         color: var(--red);
+      }
+
+      .action-result.progress {
+        color: var(--yellow);
+      }
+
+      .part-update .action-result {
+        margin-top: 6px;
+      }
+
+      .tile-update {
+        display: block;
+        color: var(--purple-text);
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       .pause-row {
@@ -5097,6 +5116,41 @@
           .join(', ');
       }
 
+      // Updating Radarr, Sonarr and Prowlarr with their own updater: the PC asks for it and follows it.
+      const UPDATE_RUNNING = ['checking', 'updating', 'restarting', 'starting'];
+
+      /** Short version for the button: 7.0.3.10918 → 7.0.3. */
+      const shortVersion = (version) => String(version ?? '').split('.').slice(0, 3).join('.');
+
+      const isUpdateRunning = (job) => Boolean(job) && UPDATE_RUNNING.includes(job.phase);
+
+      const updateButtonLabel = (update, running = false) => (running ? 'Actualizando…' : `Actualizar a ${shortVersion(update.latest)}`);
+
+      /** The line on the card about the new version. */
+      function updateNote(update) {
+        if (!update) return null;
+        const note = `Versión nueva: ${update.latest} (tenés ${update.current})`;
+        return update.canInstall ? note : `${note}. ${update.reason}`;
+      }
+
+      /** The confirmation before updating. A new major version can change things, so it says so. */
+      function updateQuestion(part) {
+        const { current, latest, major } = part.update;
+        const lines = [
+          `¿Actualizar ${part.name} a la versión ${latest}?`,
+          `Se va a frenar ${part.name} un momento, se actualiza y vuelve a prender solo. Tenés la ${current}.`,
+        ];
+        if (major) {
+          const from = String(current).split('.')[0];
+          const to = String(latest).split('.')[0];
+          lines.push(`Es una versión grande (de la ${from} a la ${to}): puede traer cambios en su pantalla o su configuración. Por eso ${part.name} no la instala solo.`);
+        }
+        return lines.join('\n\n');
+      }
+
+      /** Color of the update line: still going, done or failed. */
+      const updateTone = (job) => (isUpdateRunning(job) ? 'progress' : job?.ok ? 'ok' : 'failed');
+
       // --- Fin de textos ---
 
       // --- Dibujo ---
@@ -5383,6 +5437,7 @@
             el('span', 'tile-name', part.name),
             stateBadge(part),
             el('span', 'tile-uptime', uptime === NO_DATA ? NO_DATA : `${uptime} uptime`),
+            part.update ? el('span', 'tile-update', `Nueva versión: ${shortVersion(part.update.latest)}`) : null,
           ),
           partSpark(part),
         );
@@ -5623,6 +5678,7 @@
           stateNote ? el('p', 'muted small', stateNote) : null,
           part.detail ? el('p', 'muted small', part.detail) : null,
           issueList(part.issues.map((issue) => issue.message)),
+          updateSection(part),
           el('div', 'part-spark', el('p', 'note', 'Disponibilidad'), tinted(partSpark(part), partColor(part))),
           partFooter(part),
         );
@@ -5642,21 +5698,46 @@
         return button;
       }
 
+      /** The update of this part: newest progress read from the PC, or the one in the status. */
+      const updateJobOf = (part) => updateJobs.get(part.id) ?? part.updateJob ?? null;
+
+      /** New version and how the update is going (Actualizando… / Reiniciando… / Listo / the reason it failed). */
+      function updateSection(part) {
+        const job = updateJobOf(part);
+        const running = isUpdateRunning(job);
+        const note = !running && part.update ? updateNote(part.update) : null;
+        return el(
+          'div',
+          'part-update',
+          note && part.update.canInstall ? el('p', 'muted small update-note', note) : null,
+          note && !part.update.canInstall ? issueList([note]) : null,
+          job ? el('p', `action-result ${updateTone(job)}`, job.message) : null,
+        );
+      }
+
       function partFooter(part) {
         if (!part.control) return null;
         const running = busyParts.get(part.id);
+        const updating = isUpdateRunning(updateJobOf(part));
         const action = running ?? availableAction(part);
         const button = el('button', 'button part-action', actionLabel(action, Boolean(running), part.control.kind));
         button.type = 'button';
-        button.disabled = Boolean(running);
+        button.disabled = Boolean(running) || updating;
         button.addEventListener('click', () => runPartAction(part, action));
+        let update = null;
+        if (part.update?.canInstall || updating) {
+          update = el('button', 'button primary part-action', updating ? updateButtonLabel(part.update, true) : updateButtonLabel(part.update));
+          update.type = 'button';
+          update.disabled = updating || Boolean(running) || part.state === 'down';
+          update.addEventListener('click', () => runPartUpdate(part));
+        }
         const result = actionResults.get(part.id);
         const showResult = result && Date.now() < result.until;
         return el(
           'div',
           'part-end',
           showResult ? el('p', `action-result ${result.ok ? 'ok' : 'failed'}`, result.message) : null,
-          el('div', 'part-footer', button),
+          el('div', 'part-footer', update, button),
         );
       }
 
@@ -6314,6 +6395,11 @@
       let downloadsResult = null;
       const busyParts = new Map();
       const actionResults = new Map();
+      // The latest progress of an update read from the PC, newer than the one in the last status.
+      const updateJobs = new Map();
+      const watchingUpdates = new Set();
+      const UPDATE_POLL_MS = 3000;
+      const UPDATE_WATCH_MS = 20 * 60 * 1000;
       const shownStates = new Map();
       const ACTION_RESULT_MS = 60000;
       const BULK_CONCURRENCY = 3;
@@ -6360,7 +6446,8 @@
 
       function updateBulkButtons() {
         const parts = lastStatus?.parts ?? [];
-        const blocked = busyParts.size > 0 || $('content').classList.contains('stale');
+        const updating = (lastStatus?.parts ?? []).some((part) => isUpdateRunning(updateJobOf(part)));
+        const blocked = busyParts.size > 0 || updating || $('content').classList.contains('stale');
         $('stop-all').disabled = blocked || partsForAction(parts, 'stop').length === 0;
         $('start-all').disabled = blocked || partsForAction(parts, 'start').length === 0;
       }
@@ -6372,7 +6459,7 @@
       }
 
       function runAllParts(action) {
-        const parts = partsForAction(lastStatus.parts, action);
+        const parts = partsForAction(lastStatus.parts, action).filter((part) => !isUpdateRunning(updateJobOf(part)));
         if (action === 'stop') {
           const names = parts.map((part) => part.name).join(', ');
           const question = `¿Apagar todo?\n\nSe frenan: ${names}.\n\nDeja de funcionar lo que dependa de ellos hasta que los prendas. Tailscale y este panel siguen andando, para poder prender todo de nuevo.`;
@@ -6391,6 +6478,60 @@
         busyParts.set(part.id, action);
         actionResults.delete(part.id);
         renderPartViews(lastStatus);
+        updateBulkButtons();
+      }
+
+      /** Asks the PC to update a program, after confirming, and follows it until it is done. */
+      async function runPartUpdate(part) {
+        if (!part.update?.canInstall || !window.confirm(updateQuestion(part))) return;
+        actionResults.delete(part.id);
+        updateJobs.set(part.id, { phase: 'checking', message: `Revisando la actualización de ${part.name}…` });
+        renderPartViews(lastStatus);
+        updateBulkButtons();
+        let body;
+        try {
+          const response = await apiRequest(pcHost, '/api/parts/' + part.id + '/update', { method: 'POST', timeoutMs: ACTION_TIMEOUT_MS });
+          body = await response.json();
+        } catch {
+          body = { ok: false, message: 'No llegó la respuesta de la PC' };
+        }
+        updateJobs.delete(part.id);
+        if (!body.ok) {
+          actionResults.set(part.id, { ok: false, message: body.message ?? body.error ?? 'No se pudo actualizar', until: Date.now() + ACTION_RESULT_MS });
+          renderPartViews(lastStatus);
+          updateBulkButtons();
+          return;
+        }
+        updateJobs.set(part.id, body.job);
+        renderPartViews(lastStatus);
+        watchUpdate(part.id);
+      }
+
+      /** Reads the progress every few seconds until it ends; also after reopening the app in the middle of one. */
+      async function watchUpdate(id) {
+        if (watchingUpdates.has(id)) return;
+        watchingUpdates.add(id);
+        const until = Date.now() + UPDATE_WATCH_MS;
+        try {
+          while (Date.now() < until && pcHost) {
+            await new Promise((resolve) => setTimeout(resolve, UPDATE_POLL_MS));
+            try {
+              const response = await apiRequest(pcHost, '/api/parts/' + id + '/update');
+              if (response.ok) {
+                const { job } = await response.json();
+                if (job) updateJobs.set(id, job);
+              }
+            } catch {
+              // The PC can take a moment while the program restarts: keep trying.
+            }
+            if (lastStatus) renderPartViews(lastStatus);
+            if (!isUpdateRunning(updateJobs.get(id))) break;
+          }
+        } finally {
+          watchingUpdates.delete(id);
+        }
+        await refresh();
+        updateJobs.delete(id);
         updateBulkButtons();
       }
 
@@ -7136,6 +7277,8 @@
           }
           render(lastStatus);
           hideSplash();
+          // An update started before reopening the app (or from another device): follow it too.
+          for (const part of lastStatus.parts) if (isUpdateRunning(part.updateJob)) watchUpdate(part.id);
           if (document.body.dataset.view === 'jellyfin') loadJellyfin();
           if (document.body.dataset.view === 'library') loadLibrary();
           if (document.body.dataset.view === 'overview') loadHomeJellyfin();

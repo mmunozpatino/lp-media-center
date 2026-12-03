@@ -7,9 +7,9 @@ import { describe, it } from 'node:test';
 // La interfaz es un solo HTML: se prueba la sección de textos, que no toca el DOM.
 const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
 const textos = /--- Textos ---([\s\S]*)\/\/ --- Fin de textos ---/.exec(html)[1];
-const { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText } =
+const { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone } =
   new Function(
-    `${textos}; return { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText };`,
+    `${textos}; return { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone };`,
   )();
 
 const require = createRequire(import.meta.url);
@@ -679,5 +679,41 @@ describe('Library', () => {
     assert.match(html, /apiRequest\(pcHost, '\/api\/library'/);
     assert.match(html, /entry\.deletable && entry\.deleteId \? deleteButton\(entry\.deleteId, title\) : null/);
     assert.doesNotMatch(html, /otra versión|buscar otra/i);
+  });
+});
+
+describe('actualizar un programa', () => {
+  const update = { current: '6.4.4.10685', latest: '7.0.3.10918', major: true, canInstall: true, reason: null };
+  const part = { id: 'radarr', name: 'Radarr', update };
+
+  it('el botón dice a qué versión, corta', () => {
+    assert.equal(shortVersion('7.0.3.10918'), '7.0.3');
+    assert.equal(updateButtonLabel(update), 'Actualizar a 7.0.3');
+    assert.equal(updateButtonLabel(update, true), 'Actualizando…');
+  });
+
+  it('pregunta antes, avisando que se frena un momento y si es una versión grande', () => {
+    const question = updateQuestion(part);
+    assert.match(question, /¿Actualizar Radarr a la versión 7\.0\.3\.10918\?/);
+    assert.match(question, /Se va a frenar Radarr un momento, se actualiza y vuelve a prender solo/);
+    assert.match(question, /de la 6 a la 7/);
+    assert.doesNotMatch(updateQuestion({ ...part, update: { ...update, latest: '6.4.5.1', major: false } }), /versión grande/);
+  });
+
+  it('dice la versión nueva y, si no se puede desde acá, por qué', () => {
+    assert.equal(updateNote(update), 'Versión nueva: 7.0.3.10918 (tenés 6.4.4.10685)');
+    assert.match(updateNote({ ...update, canInstall: false, reason: 'Actualizalo por Docker.' }), /\. Actualizalo por Docker\.$/);
+    assert.equal(updateNote(null), null);
+  });
+
+  it('distingue lo que sigue en curso de lo terminado', () => {
+    for (const phase of ['checking', 'updating', 'restarting', 'starting']) {
+      assert.equal(isUpdateRunning({ phase }), true, phase);
+      assert.equal(updateTone({ phase }), 'progress', phase);
+    }
+    assert.equal(isUpdateRunning({ phase: 'done', ok: true }), false);
+    assert.equal(isUpdateRunning(null), false);
+    assert.equal(updateTone({ phase: 'done', ok: true }), 'ok');
+    assert.equal(updateTone({ phase: 'failed', ok: false }), 'failed');
   });
 });

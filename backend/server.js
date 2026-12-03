@@ -1,6 +1,6 @@
 // Backend de LP Media Center: un solo script, solo con módulos nativos de Node.
 // Consulta los programas de esta PC y entrega el estado en GET /api/status. Frena o levanta un programa
-// con POST /api/parts/<id>/stop o /start. Las claves se leen en cada consulta, viajan solo en cabeceras
+// con POST /api/parts/<id>/stop o /start, y actualiza Radarr, Sonarr y Prowlarr con /api/parts/<id>/update. Las claves se leen en cada consulta, viajan solo en cabeceras
 // hacia 127.0.0.1 y nunca salen en una respuesta.
 // Escucha en IPv4 para que llegue el celular. Desde esta PC no pide login; desde afuera exige un dispositivo
 // emparejado y la contraseña del panel, y solo acepta direcciones privadas y de Tailscale. El firewall
@@ -262,7 +262,8 @@ async function arrPart(service, apiVersion, config) {
   const startedAt = toIso(status.startTime);
   try {
     const health = await getJson(`${base}/health`, options);
-    const issues = health.map((item) => ({ level: item.type ?? 'warning', message: item.message ?? '' }));
+    // `source` lets the collector drop the "new update" notice when the card already offers the update; it never reaches the app.
+    const issues = health.map((item) => ({ level: item.type ?? 'warning', message: item.message ?? '', source: item.source ?? null }));
     const serious = issues.filter((issue) => issue.level !== 'notice' && issue.level !== 'ok');
     return { state: stateFromIssues(serious), version, startedAt, detail: null, issues };
   } catch (error) {
@@ -856,7 +857,14 @@ const NO_REQUESTS = { items: [], total: 0, error: null };
 
 export function createCollector(
   config,
-  { run = runCommand, lanIp = detectLanIp, mailbox = null, features = () => resolveFeatures(null), interfaces = () => os.networkInterfaces() } = {},
+  {
+    run = runCommand,
+    lanIp = detectLanIp,
+    mailbox = null,
+    features = () => resolveFeatures(null),
+    interfaces = () => os.networkInterfaces(),
+    updates = null,
+  } = {},
 ) {
   return async function collect() {
     const { enabled } = features();
@@ -888,6 +896,10 @@ export function createCollector(
     }
     // Without "control", no part offers its stop and start buttons.
     if (!can('control')) for (const part of parts) part.control = null;
+    for (const part of parts) {
+      if (updates) updates.annotate(part, { canControl: can('control') });
+      for (const issue of part.issues ?? []) delete issue.source;
+    }
     return {
       generatedAt: new Date().toISOString(),
       network: { lanIp: lan, tailscaleIp },
@@ -1016,9 +1028,9 @@ export function isTailscaleAddress(address = '') {
 
 export function createController(
   config,
-  { run = runCommand, waitMs = 45000, pollMs = 1500 } = {},
+  { run = runCommand, waitMs = 45000, pollMs = 1500, busy = new Set() } = {},
 ) {
-  const busy = new Set();
+  // `busy` is shared with the updater: a program being updated cannot be stopped or started at the same time.
 
   /** Hace la acción y espera hasta comprobarla: "levantado" significa que volvió a responder. */
   return async function act(id, action, { remoteAddress } = {}) {
@@ -1053,6 +1065,307 @@ export function createController(
       busy.delete(id);
     }
   };
+}
+
+// --- Updating Radarr, Sonarr and Prowlarr with their own updater ---
+// The program's own updater (ApplicationUpdate) stops it, replaces its files and starts it again. The backend only asks
+// for it and watches: the command, the program going down and coming back with the new version. If it does not come
+// back, it starts it the same way as the start button. Jellyfin, qBittorrent, Bazarr and Seerr have no such updater.
+
+const UPDATABLE = { radarr: 'v3', sonarr: 'v3', prowlarr: 'v1' };
+const FAILED_COMMAND = new Set(['failed', 'aborted', 'cancelled']);
+const UPDATE_CHECK_SOURCE = 'UpdateCheck';
+const RUNNING_PHASES = new Set(['checking', 'updating', 'restarting', 'starting']);
+
+const versionParts = (version) => String(version ?? '').split('.').map((part) => Number.parseInt(part, 10) || 0);
+
+/** Negative, zero or positive, like a sort function. Missing parts count as 0. */
+export function compareVersions(a, b) {
+  const left = versionParts(a);
+  const right = versionParts(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const difference = (left[i] ?? 0) - (right[i] ?? 0);
+    if (difference) return difference;
+  }
+  return 0;
+}
+
+/** The newest entry of `/update` that is newer than `current` and not installed, or null. */
+export function pickUpdate(entries, current) {
+  if (!Array.isArray(entries) || !current) return null;
+  const newer = entries.filter(
+    (entry) => entry && typeof entry.version === 'string' && entry.installed !== true && compareVersions(entry.version, current) > 0,
+  );
+  newer.sort((a, b) => compareVersions(b.version, a.version));
+  return newer[0] ?? null;
+}
+
+/** What the card offers: null without a newer version; with `canInstall: false` and the reason if it cannot be done here. */
+export function updateOffer(name, current, mechanism, entries) {
+  const target = pickUpdate(entries, current);
+  if (!target) return null;
+  let reason = null;
+  if (String(mechanism ?? '').toLowerCase() !== 'builtin') {
+    reason = `${name} no se actualiza con su actualizador propio (está en "${mechanism || 'sin dato'}"): actualizalo por ese medio.`;
+  } else if (target.installable !== true) {
+    reason = `${name} dice que la versión ${target.version} no se puede instalar sola: actualizalo desde su web, en System → Updates.`;
+  }
+  return {
+    current,
+    latest: target.version,
+    major: versionParts(target.version)[0] > versionParts(current)[0],
+    releaseDate: typeof target.releaseDate === 'string' ? target.releaseDate : null,
+    canInstall: !reason,
+    reason,
+  };
+}
+
+export function createUpdater(
+  config,
+  {
+    run = runCommand,
+    busy = new Set(),
+    now = Date.now,
+    checkEveryMs = 6 * 60 * 60 * 1000,
+    retryCheckMs = 15 * 60 * 1000,
+    checkTimeoutMs = 60000,
+    pollMs = 3000,
+    waitMs = 10 * 60 * 1000,
+    backWaitMs = 3 * 60 * 1000,
+    startWaitMs = 60000,
+    keepMs = 10 * 60 * 1000,
+  } = {},
+) {
+  const cache = new Map();
+  const checking = new Map();
+  const jobs = new Map();
+  const nameOf = (id) => PARTS.find((part) => part.id === id)?.name ?? id;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function api(id, pathname, { method = 'GET', body, timeoutMs = config.httpTimeoutMs } = {}) {
+    const service = config.services[id];
+    const key = await readXmlApiKey(service.keyFile);
+    let response;
+    try {
+      response = await fetch(`${service.url}/api/${UPDATABLE[id]}${pathname}`, {
+        method,
+        headers: { 'X-Api-Key': key, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      throw new ProbeError('down', 'No responde');
+    }
+    if (response.status === 401 || response.status === 403) throw new ProbeError('error', 'Rechazó la clave');
+    if (!response.ok) throw new ProbeError('error', `Respondió HTTP ${response.status}`);
+    try {
+      return await response.json();
+    } catch {
+      throw new ProbeError('error', 'Respondió algo que no se pudo leer');
+    }
+  }
+
+  /** Reads the version, the update mechanism and the list of updates. Only `updateMechanism` is used from /config/host. */
+  async function readOffer(id) {
+    const [status, host, entries] = await Promise.all([
+      api(id, '/system/status'),
+      api(id, '/config/host'),
+      api(id, '/update', { timeoutMs: checkTimeoutMs }),
+    ]);
+    const version = status.version ?? null;
+    return { version, offer: updateOffer(nameOf(id), version, host.updateMechanism, entries) };
+  }
+
+  /** Checks again in the background; two calls share the same check. */
+  function refresh(id) {
+    if (!UPDATABLE[id]) return Promise.resolve(null);
+    if (!checking.has(id)) {
+      const pending = readOffer(id)
+        .then(({ version, offer }) => cache.set(id, { at: now(), version, offer }))
+        // On failure, try again in a while, not on every status.
+        .catch(() => cache.set(id, { at: now() - checkEveryMs + retryCheckMs, version: null, offer: null, failed: true }))
+        .finally(() => checking.delete(id));
+      checking.set(id, pending);
+    }
+    return checking.get(id);
+  }
+
+  function visibleJob(id) {
+    const job = jobs.get(id);
+    if (!job) return null;
+    if (job.finishedAt && now() - Date.parse(job.finishedAt) > keepMs) {
+      jobs.delete(id);
+      return null;
+    }
+    return { ...job };
+  }
+
+  const isRunning = (id) => RUNNING_PHASES.has(jobs.get(id)?.phase);
+
+  /** Adds `update` and `updateJob` to a part of the status. Never waits for the check: it runs in the background. */
+  function annotate(part, { canControl = true } = {}) {
+    if (!UPDATABLE[part.id]) return;
+    const entry = cache.get(part.id);
+    const announced = (part.issues ?? []).some((issue) => issue.source === UPDATE_CHECK_SOURCE);
+    const age = entry ? now() - entry.at : Infinity;
+    const stale =
+      !entry ||
+      age >= checkEveryMs ||
+      (!entry.failed && part.version && entry.version !== part.version) ||
+      (announced && !entry.offer && age >= retryCheckMs);
+    if (stale && part.state !== 'down' && part.state !== 'error' && !isRunning(part.id)) refresh(part.id);
+
+    let offer = entry && (!part.version || entry.version === part.version) ? entry.offer : null;
+    if (offer && !canControl) {
+      offer = { ...offer, canInstall: false, reason: 'Para actualizar desde acá, prendé "Prender y apagar programas" en Settings.' };
+    }
+    part.update = offer ? { ...offer } : null;
+    part.updateJob = visibleJob(part.id);
+    // The card already offers the update: Radarr's own notice would say the same thing as a problem.
+    if (offer && announced) {
+      part.issues = part.issues.filter((issue) => issue.source !== UPDATE_CHECK_SOURCE);
+      if (part.state === 'warning' && !part.detail) {
+        part.state = stateFromIssues(part.issues.filter((issue) => issue.level !== 'notice' && issue.level !== 'ok'));
+      }
+    }
+  }
+
+  function setJob(id, changes) {
+    const job = { ...jobs.get(id), ...changes };
+    jobs.set(id, job);
+    return job;
+  }
+
+  function finish(id, ok, message, version = null) {
+    cache.delete(id);
+    busy.delete(id);
+    return setJob(id, { phase: ok ? 'done' : 'failed', ok, message, version, finishedAt: new Date(now()).toISOString() });
+  }
+
+  async function currentVersion(id) {
+    try {
+      return (await api(id, '/system/status')).version ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Follows the update until the program answers with a newer version, or gives up and says why. */
+  async function follow(id, commandId, offer) {
+    const name = nameOf(id);
+    const deadline = now() + waitMs;
+    let downCount = 0;
+    let sawDown = false;
+    let downSince = null;
+    let completedAt = null;
+    let lastMessage = null;
+    while (now() < deadline) {
+      await sleep(pollMs);
+      const version = await currentVersion(id);
+      if (!version) {
+        // Two misses in a row: a single slow answer while it downloads is not a restart.
+        downCount += 1;
+        if (downCount >= 2) {
+          sawDown = true;
+          downSince ??= now();
+          if (jobs.get(id).phase !== 'restarting') setJob(id, { phase: 'restarting', message: `Reiniciando ${name}…` });
+          if (now() - downSince >= backWaitMs) break;
+        }
+        continue;
+      }
+      downCount = 0;
+      downSince = null;
+      if (compareVersions(version, offer.current) > 0) return finish(id, true, `Listo: ${name} quedó en la versión ${version}`, version);
+      if (sawDown) {
+        return finish(id, false, `${name} volvió a prender con la misma versión (${version}): su actualizador no pudo reemplazar los archivos. Mirá su registro en System → Logs.`, version);
+      }
+      let command = null;
+      try {
+        command = await api(id, `/command/${commandId}`);
+      } catch {
+        continue;
+      }
+      if (typeof command.message === 'string' && command.message) lastMessage = command.message.slice(0, 200);
+      if (FAILED_COMMAND.has(command.status)) {
+        return finish(id, false, `${name} no pudo actualizarse${lastMessage ? ` (dice: "${lastMessage}")` : ''}.`, version);
+      }
+      if (command.status === 'completed') {
+        completedAt ??= now();
+        if (now() - completedAt >= backWaitMs) {
+          return finish(id, false, `${name} terminó el pedido pero no se reinició${lastMessage ? ` (dice: "${lastMessage}")` : ''}.`, version);
+        }
+      }
+    }
+
+    const version = await currentVersion(id);
+    if (version) {
+      if (compareVersions(version, offer.current) > 0) return finish(id, true, `Listo: ${name} quedó en la versión ${version}`, version);
+      return finish(id, false, `Pasaron ${Math.round(waitMs / 60000)} minutos y ${name} sigue en la versión ${version}.`, version);
+    }
+
+    // It did not come back by itself: start it like the start button does.
+    setJob(id, { phase: 'starting', message: `${name} no volvió solo: prendiéndolo…` });
+    try {
+      await CONTROLS[id].start(run, config);
+    } catch (error) {
+      return finish(id, false, `${name} no volvió a prender y no se pudo prender: ${error instanceof ProbeError ? error.message : 'Windows no pudo hacerlo'}.`);
+    }
+    const startDeadline = now() + startWaitMs;
+    while (now() < startDeadline) {
+      await sleep(pollMs);
+      const back = await currentVersion(id);
+      if (!back) continue;
+      if (compareVersions(back, offer.current) > 0) return finish(id, true, `Listo: ${name} quedó en la versión ${back} (hubo que prenderlo)`, back);
+      return finish(id, false, `${name} volvió a prender, pero con la misma versión (${back}).`, back);
+    }
+    return finish(id, false, `${name} no volvió a responder después de actualizarse: probá prenderlo desde acá.`);
+  }
+
+  /** Starts the update. Answers right away; the progress is in `job(id)` and in the status. */
+  async function start(id) {
+    if (!Object.hasOwn(UPDATABLE, id)) return [404, { error: 'No existe' }];
+    const name = nameOf(id);
+    if (busy.has(id)) return [409, { ok: false, message: `${name} ya tiene una acción en curso` }];
+    busy.add(id);
+    const startedAt = new Date(now()).toISOString();
+    jobs.set(id, { phase: 'checking', ok: null, message: `Revisando la actualización de ${name}…`, from: null, to: null, startedAt, finishedAt: null, version: null });
+
+    const refuse = (status, message) => {
+      jobs.delete(id);
+      busy.delete(id);
+      return [status, { ok: false, message }];
+    };
+    let checked;
+    try {
+      checked = await readOffer(id);
+    } catch (error) {
+      return refuse(502, `${name}: ${error instanceof ProbeError ? error.message : 'no se pudo revisar la actualización'}`);
+    }
+    cache.set(id, { at: now(), ...checked });
+    const { offer } = checked;
+    if (!offer) return refuse(409, `${name} ya está en la última versión`);
+    if (!offer.canInstall) return refuse(409, offer.reason);
+
+    let command;
+    try {
+      command = await api(id, '/command', { method: 'POST', body: { name: 'ApplicationUpdate', installMajorUpdate: offer.major } });
+    } catch (error) {
+      return refuse(502, `${name} no aceptó el pedido: ${error instanceof ProbeError ? error.message : 'error desconocido'}`);
+    }
+    const job = setJob(id, { phase: 'updating', from: offer.current, to: offer.latest, message: `Actualizando ${name} a ${offer.latest}…` });
+    follow(id, command?.id, offer).catch(() => finish(id, false, `No se pudo seguir la actualización de ${name}.`));
+    return [202, { ok: true, message: job.message, job: { ...job } }];
+  }
+
+  /** What GET /api/parts/<id>/update answers. */
+  function status(id) {
+    if (!Object.hasOwn(UPDATABLE, id)) return [404, { error: 'No existe' }];
+    const entry = cache.get(id);
+    return [200, { job: visibleJob(id), update: entry?.offer ? { ...entry.offer } : null }];
+  }
+
+  return { annotate, refresh, start, status, isRunning };
 }
 
 // --- Login y emparejamiento. El protocolo de la app está en ui/index.html, sección "Protocolo" ---
@@ -2572,7 +2885,18 @@ function readJsonBody(req, limit = 16 * 1024) {
 
 export function createApp(
   collect,
-  { allowedOrigins, act = null, auth = null, downloads = null, requests = null, imports = null, jellyfin = null, library = null, features = null },
+  {
+    allowedOrigins,
+    act = null,
+    auth = null,
+    downloads = null,
+    requests = null,
+    imports = null,
+    jellyfin = null,
+    library = null,
+    features = null,
+    updates = null,
+  },
 ) {
   let inFlight = null;
   const FEATURE_OFF = { error: 'Esa función está apagada en Settings → Programas y funciones', code: 'feature-off' };
@@ -2627,6 +2951,19 @@ export function createApp(
         auth.logout(token);
         return sendJson(res, 200, { ok: true });
       }
+    }
+
+    // Update Radarr, Sonarr or Prowlarr with their own updater. Same protection as stopping and starting: it stops the
+    // program for a moment. GET reads how it is going; POST starts it and answers right away (202).
+    const updateRoute = /^\/api\/parts\/([a-z]+)\/update$/.exec(pathname);
+    if (updateRoute && updates) {
+      if (req.method !== 'GET' && !post) {
+        res.setHeader('Allow', 'GET, POST');
+        return sendJson(res, 405, { error: 'Solo GET o POST' });
+      }
+      if (post && origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
+      if (functionOff('control') || serverOff(updateRoute[1])) return sendJson(res, 403, FEATURE_OFF);
+      return sendJson(res, ...(post ? await updates.start(updateRoute[1]) : updates.status(updateRoute[1])));
     }
 
     // Las acciones solo se aceptan de la app: sin Origin permitido no hay acción.
@@ -2769,9 +3106,13 @@ export function listen(server, host, port) {
 // Se inicia solo al ejecutarlo; los tests importan este archivo sin abrir el puerto.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const features = createFeatures();
-  const server = createApp(createCollector(DEFAULT_CONFIG, { mailbox: createMailboxReader(), features: features.read }), {
+  // Shared: a program that is being updated cannot be stopped or started at the same time, and the other way around.
+  const busy = new Set();
+  const updates = createUpdater(DEFAULT_CONFIG, { busy });
+  const server = createApp(createCollector(DEFAULT_CONFIG, { mailbox: createMailboxReader(), features: features.read, updates }), {
     allowedOrigins: ALLOWED_ORIGINS,
-    act: createController(DEFAULT_CONFIG),
+    act: createController(DEFAULT_CONFIG, { busy }),
+    updates,
     auth: createAuth(),
     downloads: createDownloadControl(DEFAULT_CONFIG),
     requests: createRequestRemover(DEFAULT_CONFIG, { features: features.read }),
