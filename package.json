@@ -36,7 +36,8 @@
     "files": [
       "electron/**",
       "ui/**",
-      "backend/**"
+      "backend/**",
+      "build/icon.png"
     ],
     "asarUnpack": [
       "backend/**"

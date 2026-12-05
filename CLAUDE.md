@@ -32,6 +32,14 @@ Para actualizar la app de Windows: `npm run dist` y, desde el panel Terminal, `s
 La app instalada lanza su propio backend y se registra para abrirse al iniciar Windows. Sin empaquetar (`npm run app`) no hace
 ninguna de las dos cosas.
 
+**Segundo plano y bandeja** (pedido de la usuaria el 2026-12-05): se registra con `--hidden` (`electron/startup.cjs`, tests en
+`test/startup.test.js`) y, abierta así, crea la ventana sin mostrarla. Siempre hay ícono en la bandeja (`build/icon.png`, que va
+en `files`): clic o "Abrir LP Cine Vault" la muestra; "Salir" la cierra de verdad (el backend sigue). Abrirla otra vez (menú Inicio)
+la muestra aunque esté oculta. Instalada, la X la esconde en la bandeja; `app.quit()` (Salir, "Actualizar ahora") y el cierre de
+sesión de Windows (`session-end`) sí la cierran. Sin empaquetar, la X cierra como antes, para que `npm start` corte el backend.
+Probado sin empaquetar: con `--hidden` no aparece ventana y abrirla de nuevo la muestra. **Sin probar:** la X y "Salir" en la app
+instalada, el arranque real con Windows y el aspecto del ícono en la bandeja.
+
 ## Código
 **Decisión del usuario:** el backend es un solo script de Node, solo con módulos nativos, sin dependencias de
 npm ni framework. La interfaz es un solo archivo, sin framework. La app y el backend no tienen dependencias
