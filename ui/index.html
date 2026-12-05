@@ -2581,6 +2581,60 @@
         display: none;
       }
 
+      .feature-tag {
+        justify-self: start;
+        margin-top: 2px;
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        background: color-mix(in srgb, var(--muted) 14%, transparent);
+      }
+
+      .feature-tag.found {
+        color: var(--green);
+        background: color-mix(in srgb, var(--green) 14%, transparent);
+      }
+
+      .feature-tag.idle {
+        color: var(--yellow);
+        background: color-mix(in srgb, var(--yellow) 14%, transparent);
+      }
+
+      .detect-search {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        padding: 28px 8px;
+        text-align: center;
+      }
+
+      .detect-search h2 {
+        margin: 6px 0 0;
+      }
+
+      .detect-search p {
+        max-width: 440px;
+        margin: 0;
+      }
+
+      .detect-reel {
+        width: 80px;
+        height: 80px;
+      }
+
+      .detect-result {
+        margin: 10px 0 0;
+        color: var(--green);
+        font-size: 13px;
+      }
+
+      .detect-result.warning {
+        color: var(--yellow);
+      }
+
       .theme-picker {
         display: flex;
         flex-wrap: wrap;
@@ -4589,6 +4643,39 @@
         for (const server of SERVER_CHOICES) choice.servers[server.id] = features?.selected?.servers?.[server.id] !== false;
         for (const option of FUNCTION_CHOICES) choice.functions[option.id] = features?.selected?.functions?.[option.id] !== false;
         return choice;
+      }
+
+      /**
+       * The wizard's starting choice from what the PC found: only the programs that are up, and every function except
+       * those left without what they need. Without a detection (it failed), everything on, as before.
+       */
+      function featureChoiceFromDetection(features, detection) {
+        const choice = featureChoiceOf(features);
+        if (!detection?.servers) return choice;
+        for (const server of SERVER_CHOICES) choice.servers[server.id] = detection.servers[server.id]?.running === true;
+        // In order: a function that requires another comes after it.
+        for (const option of FUNCTION_CHOICES) if (functionBlockedReason(choice, option.id)) choice.functions[option.id] = false;
+        return choice;
+      }
+
+      /** Label next to each program in the wizard: { text, state }, or null without a detection. */
+      function detectionTag(detection, id) {
+        const entry = detection?.servers?.[id];
+        if (!entry) return null;
+        if (entry.running) return { text: 'Encontrado', state: 'found' };
+        if (entry.installed) return { text: 'Instalado, no está corriendo', state: 'idle' };
+        return { text: 'No está corriendo', state: 'missing' };
+      }
+
+      /**
+       * What the PC app shows before anything else: 'features' (the wizard) while the choice was never saved, even with
+       * an administrator, then 'admin' if it is missing. Never on the phone, and not without `features` (older backend).
+       */
+      function firstRunStep(status, mobile) {
+        if (mobile || !status) return null;
+        if (status.features && !status.features.configured) return 'features';
+        if (status.admin && !status.admin.configured) return 'admin';
+        return null;
       }
 
       const number = (value, digits) =>
@@ -6991,8 +7078,8 @@
       let featuresEditing = false;
 
       /** Checkboxes for programs and functions. `choice` changes with them; read only on the phone. */
-      function featurePicker(features, { readOnly = false } = {}) {
-        const choice = featureChoiceOf(features);
+      function featurePicker(features, { readOnly = false, initial = null, detection = null } = {}) {
+        const choice = initial ?? featureChoiceOf(features);
         const hints = new Map();
         const updateHints = () => {
           for (const [id, hint] of hints) hint.textContent = choice.functions[id] ? (functionBlockedReason(choice, id) ?? '') : '';
@@ -7008,11 +7095,19 @@
           });
           const hint = el('span', 'feature-hint');
           if (group === 'functions') hints.set(item.id, hint);
+          const tag = group === 'servers' ? detectionTag(detection, item.id) : null;
           return el(
             'label',
             readOnly ? 'feature-option read-only' : 'feature-option',
             input,
-            el('span', 'feature-text', el('strong', null, item.name), text ? el('span', 'muted small', text) : null, hint),
+            el(
+              'span',
+              'feature-text',
+              el('strong', null, item.name),
+              text ? el('span', 'muted small', text) : null,
+              tag ? el('span', 'feature-tag ' + tag.state, tag.text) : null,
+              hint,
+            ),
           );
         };
         const node = el(
@@ -7072,9 +7167,44 @@
       }
 
       /** First time on this PC, before the administrator: what to monitor and what to show. */
-      function showFeaturesWizard() {
+      // The search lasts at least this long, even if the PC answers sooner: asked by the user, so the first start
+      // visibly looks for the programs. Searching again is shorter.
+      const DETECT_MIN_MS = 3500;
+      const DETECT_AGAIN_MIN_MS = 1500;
+
+      /** The splash reel, spinning while the PC looks for its programs. */
+      function detectReel() {
+        const node = svgNode('svg', { class: 'splash-reel detect-reel', viewBox: '0 0 64 64', 'aria-hidden': 'true' });
+        node.append(svgNode('use', { href: '#art-reel' }));
+        return node;
+      }
+
+      /** First time on this PC (or a choice never saved): look for the programs, then what to monitor and what to show. */
+      async function showFeaturesWizard({ minMs = DETECT_MIN_MS } = {}) {
         $('summary').textContent = 'Primera vez en esta PC';
-        const picker = featurePicker(lastStatus?.features);
+        showGate(
+          el(
+            'div',
+            'detect-search',
+            detectReel(),
+            el('h2', null, 'Buscando programas en esta PC…'),
+            el('p', 'muted', 'Jellyfin, Radarr, Sonarr, qBittorrent, Seerr, el bot y los demás. Solo pregunta si están prendidos: no cambia nada.'),
+            el('span', 'splash-bar'),
+          ),
+        );
+        $('gate').classList.add('wide');
+        const [detection] = await Promise.all([
+          setupRequest('/api/setup/detect').catch(() => null),
+          new Promise((resolve) => setTimeout(resolve, minMs)),
+        ]);
+        if (!gateOpen) return;
+        renderFeaturesWizard(detection?.servers ? detection : null);
+      }
+
+      function renderFeaturesWizard(detection) {
+        const features = lastStatus?.features;
+        const picker = featurePicker(features, { initial: featureChoiceFromDetection(features, detection), detection });
+        const found = detection ? SERVER_CHOICES.filter((server) => detection.servers[server.id]?.running).length : 0;
         const error = el('p', 'form-error');
         const next = actionButton('Continuar', async () => {
           await runForm(next, error, async () => {
@@ -7083,11 +7213,16 @@
             await refresh();
           }, 'Guardando…');
         }, true);
+        const again = actionButton('Buscar de nuevo', () => showFeaturesWizard({ minMs: DETECT_AGAIN_MIN_MS }));
+        const result = detection
+          ? el('p', 'detect-result', found === 1 ? 'Encontré 1 programa prendido: quedó marcado.' : `Encontré ${found} programas prendidos: quedaron marcados.`)
+          : el('p', 'detect-result warning', 'No pude buscar los programas: quedó todo marcado. Desmarcá lo que no uses o probá "Buscar de nuevo".');
         showGate(
           el('h2', null, `Qué querés usar en ${PRODUCT_NAME}`),
           el('p', 'muted', 'Marcá los programas de esta PC que querés que la app vigile y las funciones que querés ver. Lo que no marques no aparece, ni en la PC ni en los celulares, y la app no lo consulta. Lo podés cambiar cuando quieras en Settings → Programas y funciones.'),
+          result,
           picker.node,
-          el('div', 'row-actions', next),
+          el('div', 'row-actions', next, again),
           error,
         );
         $('gate').classList.add('wide');
@@ -7269,10 +7404,15 @@
         try {
           lastStatus = await fetchStatus();
           if (isMobile) await rememberNetwork(lastStatus.network);
-          if (!isMobile && lastStatus.admin && !lastStatus.admin.configured) {
-            // First time on this PC: first what to use, then the administrator. An update keeps everything on.
-            if (lastStatus.features && !lastStatus.features.configured) showFeaturesWizard();
-            else showAdminSetup();
+          // On this PC, before anything else: what to use (until it is saved, also after an update or a reinstall that
+          // kept the administrator), then the administrator if it is missing.
+          const step = firstRunStep(lastStatus, isMobile);
+          if (step === 'features') {
+            showFeaturesWizard();
+            return;
+          }
+          if (step === 'admin') {
+            showAdminSetup();
             return;
           }
           render(lastStatus);

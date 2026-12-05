@@ -1018,6 +1018,88 @@ const CONTROLS = {
   ),
 };
 
+// --- Which programs are on this PC (first-run wizard) ---
+// Only for the wizard: it asks each program if it is up, with short timeouts and all at once. No keys are read and
+// nothing is touched: the HTTP programs only have to answer something on their port, the bot is its node.exe with
+// agent.js and Tailscale is `tailscale status`. "Installed" only checks that a file exists, without opening it.
+
+const JELLYFIN_SERVER_EXE = 'C:\\Program Files\\Jellyfin\\Server\\jellyfin.exe';
+const HTTP_DETECT_IDS = ['radarr', 'sonarr', 'prowlarr', 'bazarr', 'qbittorrent', 'jellyfin', 'seerr'];
+
+/** Files whose existence means the program is installed, by id. */
+function installMarkers(config, mailboxFile) {
+  const { services } = config;
+  return {
+    radarr: [services.radarr?.keyFile],
+    sonarr: [services.sonarr?.keyFile],
+    prowlarr: [services.prowlarr?.keyFile],
+    bazarr: [services.bazarr?.keyFile],
+    qbittorrent: [services.qbittorrent?.exe ?? QBITTORRENT_EXE],
+    jellyfin: services.jellyfin?.exe ? [services.jellyfin.exe] : [JELLYFIN_SERVER_EXE, JELLYFIN_TRAY_EXE],
+    seerr: [services.seerr?.keyFile].flat(),
+    bot: [mailboxFile],
+    tailscale: [config.tailscaleExe],
+  };
+}
+
+export function createDetector(
+  config,
+  { run = runCommand, exists = existsSync, timeoutMs = 1500, commandTimeoutMs = 6000, mailboxFile = MAILBOX_CONFIG } = {},
+) {
+  const markers = installMarkers(config, mailboxFile);
+  const quick = { ...config, httpTimeoutMs: timeoutMs, commandTimeoutMs };
+
+  /** Any HTTP answer on its port counts as up: without its key it may say 401, and that is enough. */
+  async function answersHttp(id) {
+    const url = config.services[id]?.url;
+    if (!url) return false;
+    try {
+      const response = await fetch(`${url}/`, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+      await response.body?.cancel().catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function isRunning(id) {
+    if (HTTP_DETECT_IDS.includes(id)) return answersHttp(id);
+    try {
+      const { state } = await PROBES[id](quick, run);
+      return state !== 'down';
+    } catch {
+      return false;
+    }
+  }
+
+  const isInstalled = (id) => {
+    try {
+      return (markers[id] ?? []).some((file) => typeof file === 'string' && exists(file));
+    } catch {
+      return false;
+    }
+  };
+
+  let inFlight = null;
+  async function detect() {
+    const entries = await Promise.all(
+      SERVER_IDS.map(async (id) => {
+        const running = await isRunning(id);
+        return [id, { running, installed: running || isInstalled(id) }];
+      }),
+    );
+    return [200, { servers: Object.fromEntries(entries) }];
+  }
+
+  // Two wizards (or a double click) share the same search.
+  return function detectShared() {
+    inFlight ??= detect().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+}
+
 /** Si el pedido entró por Tailscale. Cubre IPv4 (100.64.0.0/10), IPv4 mapeada a IPv6 e IPv6 de Tailscale. */
 export function isTailscaleAddress(address = '') {
   const plain = address.toLowerCase().replace(/^::ffff:/, '');
@@ -2896,6 +2978,7 @@ export function createApp(
     library = null,
     features = null,
     updates = null,
+    detect = null,
   },
 ) {
   let inFlight = null;
@@ -2934,6 +3017,8 @@ export function createApp(
       const rename = /^\/api\/setup\/devices\/([a-f0-9]+)\/rename$/.exec(pathname);
       if (post && rename) return sendJson(res, ...auth.renameDevice(rename[1], await readJsonBody(req)));
       if (post && pathname === '/api/setup/jellyfin-key' && jellyfin) return sendJson(res, ...(await jellyfin.saveKey(await readJsonBody(req))));
+      // First-run wizard: which programs are up on this PC. Read only, no keys.
+      if (req.method === 'GET' && pathname === '/api/setup/detect' && detect) return sendJson(res, ...(await detect()));
       if (post && pathname === '/api/setup/features' && features) {
         const saved = features.save(await readJsonBody(req));
         // Library is rebuilt with the new choice, and the next status already uses it.
@@ -3120,6 +3205,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     jellyfin: createJellyfin(DEFAULT_CONFIG),
     library: createLibrary(DEFAULT_CONFIG, { features: features.read }),
     features,
+    detect: createDetector(DEFAULT_CONFIG),
   });
   try {
     await listen(server, HOST, PORT);

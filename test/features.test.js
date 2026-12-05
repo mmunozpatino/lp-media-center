@@ -15,6 +15,7 @@ import {
   createApp,
   createAuth,
   createCollector,
+  createDetector,
   createFeatures,
   createLibrary,
   createRequestRemover,
@@ -34,7 +35,7 @@ after(async () => {
 const html = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
 const textos = /--- Textos ---([\s\S]*)\/\/ --- Fin de textos ---/.exec(html)[1];
 const ui = new Function(
-  `${textos}; return { SERVER_CHOICES, FUNCTION_CHOICES, VIEW_FUNCTION, functionOn, serverOn, viewVisible, functionBlockedReason, featureChoiceOf, featuresSummary };`,
+  `${textos}; return { SERVER_CHOICES, FUNCTION_CHOICES, VIEW_FUNCTION, functionOn, serverOn, viewVisible, functionBlockedReason, featureChoiceOf, featuresSummary, featureChoiceFromDetection, detectionTag, firstRunStep };`,
 )();
 
 /** Un programa falso que anota cada pedido que recibe y responde 200 con `{}`. */
@@ -347,5 +348,154 @@ describe('la interfaz muestra solo lo elegido', () => {
     assert.equal(choice.functions.storage, false);
     assert.equal(choice.functions.library, true);
     assert.equal(ui.featuresSummary(features), '8 de 9 programas · 9 de 10 funciones');
+  });
+});
+
+describe('buscar los programas de esta PC (asistente)', () => {
+  const ORIGIN = 'app://lp-media-center';
+
+  /** A port where nothing listens. */
+  async function closedPort() {
+    const server = http.createServer();
+    const { port } = await listen(server, '127.0.0.1', 0);
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+
+  async function detectConfig(seen) {
+    const config = await countingConfig(seen);
+    const dead = `http://127.0.0.1:${await closedPort()}`;
+    // Up: Radarr, qBittorrent, Jellyfin. Down: the rest of the HTTP programs.
+    for (const id of ['sonarr', 'prowlarr', 'bazarr', 'seerr']) config.services[id] = { ...config.services[id], url: dead };
+    config.services.sonarr.keyFile = path.join(tmp, 'sonarr-instalado.xml');
+    config.services.prowlarr.keyFile = path.join(tmp, 'no-existe.xml');
+    return { ...config, tailscaleExe: 'C:\\Ejemplo\\tailscale.exe' };
+  }
+
+  it('dice qué está prendido y qué está instalado, sin claves ni cambios', async () => {
+    const seen = [];
+    const config = await detectConfig(seen);
+    const commands = [];
+    const run = async (file, args) => {
+      commands.push(file);
+      if (file === 'powershell.exe') return JSON.stringify([{ CommandLine: 'node.exe "C:\\Ejemplo\\media-bot\\agent\\agent.js"', CreationDate: null }]);
+      if (file === config.tailscaleExe) return JSON.stringify({ BackendState: 'Stopped', Version: '1.0.0-x' });
+      throw new Error('inesperado');
+    };
+    const installed = new Set([config.services.sonarr.keyFile, config.tailscaleExe]);
+    const detect = createDetector(config, { run, exists: (file) => installed.has(file), timeoutMs: 800, mailboxFile: path.join(tmp, 'no-hay-bot.json') });
+    const started = Date.now();
+    const [status, body] = await detect();
+    assert.equal(status, 200);
+    assert.ok(Date.now() - started < 5000, 'con timeouts cortos');
+    const { servers: found } = body;
+    assert.deepEqual(Object.keys(found).sort(), [...SERVER_IDS].sort());
+    assert.deepEqual(found.radarr, { running: true, installed: true });
+    assert.deepEqual(found.qbittorrent, { running: true, installed: true });
+    assert.deepEqual(found.jellyfin, { running: true, installed: true });
+    assert.deepEqual(found.sonarr, { running: false, installed: true }, 'instalado pero apagado');
+    assert.deepEqual(found.prowlarr, { running: false, installed: false });
+    assert.deepEqual(found.seerr, { running: false, installed: false });
+    assert.deepEqual(found.bot, { running: true, installed: true }, 'el proceso de agent.js');
+    assert.deepEqual(found.tailscale, { running: false, installed: true }, 'desconectado');
+    // Only the root of each program, never an API with its key; only status commands.
+    assert.ok(seen.every((line) => line.endsWith(' /')), seen.join(', '));
+    assert.deepEqual(commands.sort(), [config.tailscaleExe, 'powershell.exe'].sort());
+  });
+
+  it('si los comandos fallan, esos programas salen apagados', async () => {
+    const config = await detectConfig([]);
+    const detect = createDetector(config, {
+      run: async () => {
+        throw new Error('no anda');
+      },
+      exists: () => false,
+      timeoutMs: 800,
+      mailboxFile: path.join(tmp, 'no-hay-bot.json'),
+    });
+    const [, { servers: found }] = await detect();
+    assert.deepEqual(found.bot, { running: false, installed: false });
+    assert.deepEqual(found.tailscale, { running: false, installed: false });
+  });
+
+  it('la ruta responde solo a la app de esta PC', async () => {
+    let calls = 0;
+    const server = createApp(async () => ({ parts: [] }), {
+      allowedOrigins: [ORIGIN],
+      auth: createAuth({ file: path.join(tmp, 'auth-detect.json') }),
+      detect: async () => {
+        calls += 1;
+        return [200, { servers: { radarr: { running: true, installed: true } } }];
+      },
+    });
+    const { port } = await listen(server, '127.0.0.1', 0);
+    servers.push(server);
+    const get = (headers) =>
+      new Promise((resolve, reject) => {
+        http
+          .get(`http://127.0.0.1:${port}/api/setup/detect`, { headers }, (res) => {
+            let text = '';
+            res.on('data', (chunk) => (text += chunk));
+            res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(text || '{}') }));
+          })
+          .on('error', reject);
+      });
+    assert.equal((await get({})).status, 403, 'sin el origen de la app');
+    assert.equal(calls, 0);
+    const ok = await get({ Origin: ORIGIN });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.servers.radarr.running, true);
+    assert.equal(calls, 1);
+  });
+});
+
+describe('asistente de primer arranque en la interfaz', () => {
+  const detection = {
+    servers: Object.fromEntries(SERVER_IDS.map((id) => [id, { running: ['jellyfin', 'radarr', 'qbittorrent'].includes(id), installed: id !== 'seerr' }])),
+  };
+
+  it('marca solo lo encontrado y apaga las funciones que quedan sin lo que necesitan', () => {
+    const choice = ui.featureChoiceFromDetection(resolveFeatures(null), detection);
+    assert.equal(choice.servers.radarr, true);
+    assert.equal(choice.servers.jellyfin, true);
+    assert.equal(choice.servers.sonarr, false);
+    assert.equal(choice.servers.bot, false);
+    assert.equal(choice.servers.tailscale, false);
+    assert.equal(choice.functions.library, true);
+    assert.equal(choice.functions.pauseDownloads, true);
+    assert.equal(choice.functions.jellyfin, true);
+    const none = ui.featureChoiceFromDetection(resolveFeatures(null), { servers: Object.fromEntries(SERVER_IDS.map((id) => [id, { running: false, installed: false }])) });
+    for (const id of ['control', 'downloads', 'pauseDownloads', 'manualImport', 'requests', 'deleteRequests', 'library', 'jellyfin']) {
+      assert.equal(none.functions[id], false, id);
+    }
+    assert.equal(none.functions.storage, true);
+    assert.equal(none.functions.network, true);
+  });
+
+  it('si la búsqueda falla, todo queda marcado', () => {
+    const choice = ui.featureChoiceFromDetection(resolveFeatures(null), null);
+    for (const id of SERVER_IDS) assert.equal(choice.servers[id], true, id);
+    for (const id of Object.keys(FUNCTIONS)) assert.equal(choice.functions[id], true, id);
+  });
+
+  it('etiqueta cada programa según lo encontrado', () => {
+    assert.equal(ui.detectionTag(detection, 'radarr').text, 'Encontrado');
+    assert.equal(ui.detectionTag(detection, 'sonarr').text, 'Instalado, no está corriendo');
+    assert.equal(ui.detectionTag(detection, 'seerr').text, 'No está corriendo');
+    assert.equal(ui.detectionTag(null, 'radarr'), null);
+  });
+
+  it('en la PC, el asistente va primero aunque ya haya administrador; en el celu, nunca', () => {
+    const fresh = resolveFeatures(null);
+    const saved = resolveFeatures({ servers: {}, functions: {} });
+    const withAdmin = { configured: true, user: 'admin' };
+    const noAdmin = { configured: false, user: null };
+    assert.equal(ui.firstRunStep({ features: fresh, admin: noAdmin }, false), 'features');
+    assert.equal(ui.firstRunStep({ features: fresh, admin: withAdmin }, false), 'features', 'reinstalada con auth.json de antes');
+    assert.equal(ui.firstRunStep({ features: saved, admin: noAdmin }, false), 'admin');
+    assert.equal(ui.firstRunStep({ features: saved, admin: withAdmin }, false), null);
+    assert.equal(ui.firstRunStep({ admin: withAdmin }, false), null, 'backend viejo, sin features');
+    assert.equal(ui.firstRunStep({ admin: noAdmin }, false), 'admin');
+    assert.equal(ui.firstRunStep({ features: fresh, admin: noAdmin }, true), null);
   });
 });

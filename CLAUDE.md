@@ -257,11 +257,26 @@ el botón explica qué activar.
   tests en `test/features.test.js`.
 - **Dónde se guarda:** `~/.lp-media-center/features.json` (fuera de AppData), con `{ servers, functions, savedAt }`. Solo
   acepta ids conocidos con `true` o `false`.
-- **Sin archivo o con archivo roto:** todo prendido, con `configured: false`, para que nadie pierda nada al actualizar. Lo
-  que no figura en el archivo cuenta como elegido, así lo nuevo llega prendido.
+- **Sin archivo o con archivo roto:** todo prendido, con `configured: false`. Lo que no figura en el archivo cuenta como
+  elegido, así lo nuevo llega prendido. El backend y los celulares siguen viendo todo hasta que se guarde una elección.
 - **Asistente de primer arranque, no página del instalador NSIS:** una página NSIS no sirve en Android y no se ve en las
-  actualizaciones con `/S`. Aparece en la app de la PC antes de "Creá el administrador", solo si no hay administrador ni
-  elección guardada.
+  actualizaciones con `/S`. **Desde el 2026-12-05** (la usuaria reinstaló de cero y no lo vio: `auth.json` sobrevive a la
+  desinstalación y antes el asistente solo salía sin administrador) aparece en la app de la PC siempre que
+  `features.configured` sea false, haya o no administrador (`firstRunStep` en la sección Textos): primero el asistente,
+  después "Creá el administrador" si falta; con administrador, directo a la app. Así, quien actualice sin elección guardada
+  lo ve una vez, precargado con lo detectado. Nunca en el celular, ni sin `features` en el estado (backend viejo).
+- **Buscar los programas (`GET /api/setup/detect`, `createDetector`):** como el resto de `/api/setup`, solo desde esta PC y
+  con el origen de la app. Prueba todos los de `SERVER_IDS` a la vez, con timeouts cortos (1,5 s HTTP, 6 s comandos) y sin
+  leer claves ni tocar nada: los programas web cuentan como prendidos si su puerto responde algo en `/` (aunque sea 401);
+  el bot, por el `node.exe` con `agent.js` (la sonda de siempre); Tailscale, por `tailscale status` (desconectado = apagado).
+  Responde `{ servers: { <id>: { running, installed } } }`; `installed` solo mira si existe un archivo (`config.xml` o
+  `config.yaml`, `settings.json` de Seerr, el `.exe` de qBittorrent, Jellyfin o Tailscale, `~/.pelis-bot/config.json`), sin
+  abrirlo. Dos pedidos simultáneos comparten la búsqueda. Lo apagado no se consulta, salvo acá, que es a pedido.
+- **Pantalla del asistente:** primero "Buscando programas en esta PC…" con el carrete del splash girando y la barra, al menos
+  3,5 s aunque termine antes (pedido de la usuaria: que el primer arranque se vea buscando; "Buscar de nuevo", 1,5 s).
+  Después, los programas marcados solo si están prendidos, con etiqueta "Encontrado", "Instalado, no está corriendo" o "No
+  está corriendo", y las funciones marcadas salvo las que quedan sin lo que necesitan (`featureChoiceFromDetection`,
+  `detectionTag`). Si la búsqueda falla, todo marcado como antes y un aviso amarillo.
 - **Cambiarlo después:** Settings, "Programas y funciones". Editable en la PC (Guardar y Descartar cambios); en el celular
   solo se ve.
 - **`POST /api/setup/features`** con `{ servers, functions }`: como el resto de `/api/setup`, solo desde esta PC y con el
@@ -299,8 +314,8 @@ el botón explica qué activar.
 | Red (`network`) | nada |
 
 - **Sin probar en real:** la interfaz en Electron y Android (asistente, Settings, menús escondidos, celular a 412 px); el
-  asistente en una instalación nueva (Windows Sandbox u otra PC: en esta ya hay administrador); la selección contra los
-  programas reales. Solo pasó por tests con programas simulados.
+  asistente en una instalación nueva (Windows Sandbox u otra PC); la selección contra los programas reales. La búsqueda
+  (`createDetector`) sí se corrió el 2026-12-05 contra esta PC (los 9 prendidos, unos 600 ms); la pantalla, no.
 
 **Pantalla:** diseño CineVault (dark cinematic) con barra lateral y vistas Overview, Services, Downloads, Requests, Library,
 Storage, Network, Jellyfin, Celulares y Settings. En celular, servicios de a dos por fila, como pidió la usuaria, sin descripción ni gráfica; descargas, pedidos y red de a uno. La barra de abajo flota y muestra Overview, Services, Downloads, Requests y "Más", que abre Library, Storage, Network, Jellyfin y Settings. Fuera de Overview, el estado general queda en una línea. Tema oscuro por defecto, o claro.
