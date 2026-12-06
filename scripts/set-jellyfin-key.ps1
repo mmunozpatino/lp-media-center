@@ -3,7 +3,19 @@
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:USERPROFILE '.lp-media-center'
 $file = Join-Path $dir 'jellyfin.key'
-$jellyfin = 'http://127.0.0.1:8096'
+# Jellyfin's port: `ports.jellyfin` in the bot's config (%USERPROFILE%\.cine-vault\config.json, or the old .pelis-bot
+# one), if it is an integer between 1024 and 65535; otherwise the usual 8096. Same rule as backend/ports.cjs.
+$jellyfinPort = 8096
+foreach ($folder in @('.cine-vault', '.pelis-bot')) {
+  $configFile = Join-Path $env:USERPROFILE "$folder\config.json"
+  if (-not (Test-Path -LiteralPath $configFile)) { continue }
+  try {
+    $chosen = (Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json).ports.jellyfin
+    if ($chosen -is [int] -or $chosen -is [long]) { if ($chosen -ge 1024 -and $chosen -le 65535) { $jellyfinPort = [int]$chosen } }
+  } catch {}
+  break
+}
+$jellyfin = "http://127.0.0.1:$jellyfinPort"
 
 $secure = Read-Host -AsSecureString 'Pegá la clave de API de Jellyfin y apretá Enter (no se va a ver)'
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)

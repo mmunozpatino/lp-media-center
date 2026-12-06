@@ -15,6 +15,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ports from './ports.cjs';
+
+const { currentPorts, findBotConfig } = ports;
 
 // --- Configuración: solo rutas y puertos, nunca claves ---
 
@@ -29,21 +32,33 @@ const ALLOWED_ORIGINS = ['app://lp-media-center', 'http://localhost'];
 // Fuera de AppData, que en esta PC está virtualizado para las herramientas de la app de Claude.
 const AUTH_FILE = path.join(os.homedir(), '.lp-media-center', 'auth.json');
 
+/**
+ * A program on 127.0.0.1 whose port comes from `ports` in the bot's config (backend/ports.cjs), read when used: if the
+ * port changes in the file, the next query already uses it. Spreading the object (as the tests do) keeps the getters.
+ */
+function localService(id, extra = {}) {
+  return Object.defineProperties(
+    { ...extra },
+    {
+      port: { enumerable: true, get: () => currentPorts()[id] },
+      url: { enumerable: true, get: () => `http://127.0.0.1:${currentPorts()[id]}` },
+    },
+  );
+}
+
 export const DEFAULT_CONFIG = {
   services: {
-    radarr: { url: 'http://127.0.0.1:7878', port: 7878, keyFile: 'C:\\ProgramData\\Radarr\\config.xml' },
-    sonarr: { url: 'http://127.0.0.1:8989', port: 8989, keyFile: 'C:\\ProgramData\\Sonarr\\config.xml' },
-    prowlarr: { url: 'http://127.0.0.1:9696', port: 9696, keyFile: 'C:\\ProgramData\\Prowlarr\\config.xml' },
-    bazarr: { url: 'http://127.0.0.1:6767', port: 6767, keyFile: 'C:\\ProgramData\\Bazarr\\config\\config.yaml' },
-    qbittorrent: { url: 'http://127.0.0.1:8080', port: 8080 },
-    jellyfin: { url: 'http://127.0.0.1:8096', port: 8096 },
+    radarr: localService('radarr', { keyFile: 'C:\\ProgramData\\Radarr\\config.xml' }),
+    sonarr: localService('sonarr', { keyFile: 'C:\\ProgramData\\Sonarr\\config.xml' }),
+    prowlarr: localService('prowlarr', { keyFile: 'C:\\ProgramData\\Prowlarr\\config.xml' }),
+    bazarr: localService('bazarr', { keyFile: 'C:\\ProgramData\\Bazarr\\config\\config.yaml' }),
+    qbittorrent: localService('qbittorrent'),
+    jellyfin: localService('jellyfin'),
     // C:\Seerr is where the pelis-bot setup wizard builds it; C:\Develop\seerr, the first manual install.
     // The first file that exists wins (same order as the wizard's uninstaller).
-    seerr: {
-      url: 'http://127.0.0.1:5055',
-      port: 5055,
+    seerr: localService('seerr', {
       keyFile: ['C:\\Seerr\\app\\config\\settings.json', 'C:\\Develop\\seerr\\app\\config\\settings.json'],
-    },
+    }),
   },
   tailscaleExe: 'C:\\Program Files\\Tailscale\\tailscale.exe',
   httpTimeoutMs: 4000,
@@ -785,7 +800,7 @@ async function probePart({ id, name }, config, run) {
 // programa de la PC. Es una consulta a internet, así que se repite como mucho una vez por minuto. Si el buzón no
 // responde o todavía no tiene /api/waiting publicado, no se muestra nada de ahí.
 
-export function createMailboxReader({ file = MAILBOX_CONFIG, fetchImpl = fetch, now = Date.now, everyMs = 60_000, timeoutMs = 5000 } = {}) {
+export function createMailboxReader({ file = botConfigFile, fetchImpl = fetch, now = Date.now, everyMs = 60_000, timeoutMs = 5000 } = {}) {
   let cache = null;
   let cachedAt = -Infinity;
   return async function readWaiting() {
@@ -793,7 +808,9 @@ export function createMailboxReader({ file = MAILBOX_CONFIG, fetchImpl = fetch, 
     cachedAt = now();
     cache = null;
     try {
-      const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(file, 'utf8'));
+      const configFile = resolveFile(file);
+      if (!configFile) return null;
+      const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(configFile, 'utf8'));
       if (typeof mailboxUrl !== 'string' || !/^https:\/\//.test(mailboxUrl) || !mailboxKey) return null;
       const response = await fetchImpl(`${mailboxUrl.replace(/\/+$/, '')}/api/waiting`, {
         headers: { Authorization: `Bearer ${mailboxKey}` },
@@ -1044,9 +1061,10 @@ function installMarkers(config, mailboxFile) {
 
 export function createDetector(
   config,
-  { run = runCommand, exists = existsSync, timeoutMs = 1500, commandTimeoutMs = 6000, mailboxFile = MAILBOX_CONFIG } = {},
+  { run = runCommand, exists = existsSync, timeoutMs = 1500, commandTimeoutMs = 6000, mailboxFile = botConfigFile } = {},
 ) {
-  const markers = installMarkers(config, mailboxFile);
+  // Built on each look, so the bot's config is found wherever it is at that moment.
+  const markers = () => installMarkers(config, resolveFile(mailboxFile));
   const quick = { ...config, httpTimeoutMs: timeoutMs, commandTimeoutMs };
 
   /** Any HTTP answer on its port counts as up: without its key it may say 401, and that is enough. */
@@ -1074,7 +1092,7 @@ export function createDetector(
 
   const isInstalled = (id) => {
     try {
-      return (markers[id] ?? []).some((file) => typeof file === 'string' && exists(file));
+      return (markers()[id] ?? []).some((file) => typeof file === 'string' && exists(file));
     } catch {
       return false;
     }
@@ -1722,7 +1740,8 @@ function writePausedHashes(file, hashes) {
  * Frena lo que esté activo y recuerda cuáles fueron: reanudar no arranca lo que ya estaba frenado a mano.
  */
 export function createDownloadControl(config) {
-  const base = `${config.services.qbittorrent.url}/api/v2`;
+  // Read on each call: the port may change in the bot's config while the backend runs.
+  const base = () => `${config.services.qbittorrent.url}/api/v2`;
   const file = config.pauseFile;
   let busy = false;
 
@@ -1733,7 +1752,7 @@ export function createDownloadControl(config) {
 
   async function request(pathname, options = {}) {
     try {
-      return await fetch(`${base}${pathname}`, { redirect: 'manual', signal: AbortSignal.timeout(config.httpTimeoutMs), ...options });
+      return await fetch(`${base()}${pathname}`, { redirect: 'manual', signal: AbortSignal.timeout(config.httpTimeoutMs), ...options });
     } catch {
       throw new ProbeError('down', 'qBittorrent no responde');
     }
@@ -1795,7 +1814,11 @@ export function createDownloadControl(config) {
 
 export const REQUEST_ROOTS = { movie: 'F:\\Movies\\_inbox', tv: 'F:\\Series' };
 const CONFIRM_MS = 3 * 60 * 1000;
-const MAILBOX_CONFIG = path.join(os.homedir(), '.pelis-bot', 'config.json');
+// The bot's config: ~/.cine-vault/config.json, or the old ~/.pelis-bot/config.json if the new one does not exist yet.
+// Looked up on every read, so the move shows up without restarting. Null if there is none.
+const botConfigFile = () => findBotConfig();
+/** A file option may be a path or a function that finds it (the default). */
+const resolveFile = (file) => (typeof file === 'function' ? file() : file);
 const JELLYFIN_KEY_FILE = path.join(os.homedir(), '.lp-media-center', 'jellyfin.key');
 const IMPORT_EVENT = 'downloadFolderImported';
 
@@ -1835,7 +1858,7 @@ export function createRequestRemover(
     fetchImpl = fetch,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now = Date.now,
-    mailboxConfigFile = MAILBOX_CONFIG,
+    mailboxConfigFile = botConfigFile,
     jellyfinKeyFile = JELLYFIN_KEY_FILE,
     roots = REQUEST_ROOTS,
     takenRetries = 3,
@@ -1961,7 +1984,9 @@ export function createRequestRemover(
 
   function readMailbox() {
     try {
-      const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(mailboxConfigFile, 'utf8'));
+      const configFile = resolveFile(mailboxConfigFile);
+      if (!configFile) return null;
+      const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(configFile, 'utf8'));
       if (typeof mailboxUrl !== 'string' || !/^https:\/\//.test(mailboxUrl) || typeof mailboxKey !== 'string' || !mailboxKey) return null;
       return { url: mailboxUrl.replace(/\/+$/, ''), key: mailboxKey };
     } catch {
@@ -2263,7 +2288,8 @@ const QUICK_CODE = /^\d{6}$/;
 const JELLYFIN_ID = /^[a-f0-9]{32}$/i;
 
 export function createJellyfin(config, { fetchImpl = fetch, keyFile = JELLYFIN_KEY_FILE } = {}) {
-  const base = config.services.jellyfin.url;
+  // Read on each call: the port may change in the bot's config while the backend runs.
+  const base = () => config.services.jellyfin.url;
 
   function readKey() {
     try {
@@ -2277,7 +2303,7 @@ export function createJellyfin(config, { fetchImpl = fetch, keyFile = JELLYFIN_K
     if (!key) throw new ProbeError('error', 'Falta la clave de Jellyfin');
     let response;
     try {
-      response = await fetchImpl(`${base}${pathname}`, {
+      response = await fetchImpl(`${base()}${pathname}`, {
         method,
         redirect: 'manual',
         headers: { Authorization: `MediaBrowser Token="${key}"` },

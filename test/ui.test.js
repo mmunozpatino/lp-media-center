@@ -21,6 +21,8 @@ const qrSection = /--- QR ---([\s\S]*)\/\/ --- Fin de QR ---/.exec(html)[1];
 const { qrMatrix, qrSvgPath } = new Function(`${qrSection}; return { qrMatrix, qrSvgPath };`)();
 
 const { isReleaseUrl, isSeerrUrl, isServiceUrl } = require('../electron/seerr-url.cjs');
+// The usual ports, so these tests do not depend on the config of the PC that runs them.
+const { DEFAULT_PORTS } = require('../backend/ports.cjs');
 const { backendScriptPath } = require('../electron/backend.cjs');
 const { releaseNotes } = await import('../scripts/changelog.mjs');
 
@@ -365,16 +367,16 @@ describe('pedidos pendientes', () => {
 describe('abrir un programa en el navegador', () => {
   it('acepta solo los puertos de los programas, en direcciones privadas', () => {
     for (const port of [7878, 8989, 9696, 6767, 8080, 8096, 5055]) {
-      assert.equal(isServiceUrl(`http://127.0.0.1:${port}`), true, String(port));
-      assert.equal(isServiceUrl(`http://100.101.102.103:${port}`), true, String(port));
+      assert.equal(isServiceUrl(`http://127.0.0.1:${port}`, DEFAULT_PORTS), true, String(port));
+      assert.equal(isServiceUrl(`http://100.101.102.103:${port}`, DEFAULT_PORTS), true, String(port));
     }
     for (const url of ['http://127.0.0.1:8787', 'http://8.8.8.8:7878', 'https://127.0.0.1:7878', 'file:///C:/x', 'javascript:alert(1)', 'http://evil.example:7878']) {
-      assert.equal(isServiceUrl(url), false, url);
+      assert.equal(isServiceUrl(url, DEFAULT_PORTS), false, url);
     }
   });
 
   it('Seerr dentro de la app sigue aceptando solo su puerto', () => {
-    assert.equal(isSeerrUrl('http://127.0.0.1:7878'), false);
+    assert.equal(isSeerrUrl('http://127.0.0.1:7878', DEFAULT_PORTS), false);
   });
 });
 
@@ -390,7 +392,7 @@ describe('backend de la app instalada', () => {
 describe('dirección de Seerr', () => {
   it('acepta el puerto de Seerr en la PC, la LAN y Tailscale', () => {
     for (const host of ['127.0.0.1', 'localhost', '192.168.1.20', '10.0.0.5', '172.16.0.1', '100.101.102.103']) {
-      assert.equal(isSeerrUrl(`http://${host}:5055`), true, host);
+      assert.equal(isSeerrUrl(`http://${host}:5055`, DEFAULT_PORTS), true, host);
     }
   });
 
@@ -404,7 +406,7 @@ describe('dirección de Seerr', () => {
       'http://100.128.0.1:5055',
       'nada',
     ]) {
-      assert.equal(isSeerrUrl(url), false, url);
+      assert.equal(isSeerrUrl(url, DEFAULT_PORTS), false, url);
     }
   });
 });
@@ -659,7 +661,7 @@ describe('Library', () => {
     assert.equal(jellyfinItemUrl(base, { jellyfinId: null, title: 'Amélie & co' }, 'srv'), `${base}/web/#/search?query=Am%C3%A9lie%20%26%20co`);
     assert.equal(jellyfinItemUrl(base, { jellyfinId: id, title: 'X' }, null), `${base}/web/#/search?query=X`);
     assert.equal(jellyfinItemUrl(base, { jellyfinId: '../evil', title: 'X' }, 'srv'), `${base}/web/#/search?query=X`);
-    assert.equal(isServiceUrl(jellyfinItemUrl(base, { jellyfinId: id, title: 'X' }, 'srv')), true);
+    assert.equal(isServiceUrl(jellyfinItemUrl(base, { jellyfinId: id, title: 'X' }, 'srv'), DEFAULT_PORTS), true);
   });
 
   it('resume los subtítulos de Bazarr, y si no responde lo dice', () => {

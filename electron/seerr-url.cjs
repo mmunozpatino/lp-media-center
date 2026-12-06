@@ -1,9 +1,14 @@
 // Qué direcciones puede abrir la app: los puertos de los programas, por HTTP, en esta PC, la LAN o
 // Tailscale. Cualquier otra se rechaza.
+// The ports come from `ports` in the bot's config, through the same module the backend uses, read when asked:
+// a port changed in the file applies without restarting the app.
 
-const SEERR_PORT = '5055';
-// Radarr, Sonarr, Prowlarr, Bazarr, qBittorrent, Jellyfin y Seerr.
-const SERVICE_PORTS = ['7878', '8989', '9696', '6767', '8080', '8096', SEERR_PORT];
+const { currentPorts } = require('../backend/ports.cjs');
+
+/** Seerr's port, as text (URL.port is text). */
+const seerrPort = (ports = currentPorts()) => String(ports.seerr);
+/** Radarr, Sonarr, Prowlarr, Bazarr, qBittorrent, Jellyfin and Seerr, as text. */
+const servicePorts = (ports = currentPorts()) => Object.values(ports).map(String);
 
 function isPrivateHost(hostname) {
   if (hostname === 'localhost') return true;
@@ -28,8 +33,9 @@ function isAllowedUrl(text, ports) {
   }
 }
 
-const isSeerrUrl = (text) => isAllowedUrl(text, [SEERR_PORT]);
-const isServiceUrl = (text) => isAllowedUrl(text, SERVICE_PORTS);
+/** `ports` is only for tests; the app always uses the ones in the config. */
+const isSeerrUrl = (text, ports) => isAllowedUrl(text, [seerrPort(ports)]);
+const isServiceUrl = (text, ports) => isAllowedUrl(text, servicePorts(ports));
 
 /** Las versiones publicadas de este repo: su página, para ver el historial, y sus descargas. */
 function isReleaseUrl(text) {

@@ -6127,9 +6127,11 @@
       function jellyfinItemButton(entry) {
         if (!serverOn(lastStatus?.features, 'jellyfin')) return null;
         const part = lastStatus?.parts?.find((candidate) => candidate.id === 'jellyfin');
+        // The port comes from the PC (it may not be the usual one): without it, there is nothing to open.
+        if (!part?.port) return null;
         const found = Boolean(entry.jellyfinId && libraryData?.jellyfin?.serverId);
         const button = libraryIconButton('arrow-up-right', found ? 'Abrir en Jellyfin' : 'Buscar en Jellyfin', () =>
-          openInBrowser(jellyfinItemUrl(serviceUrl(part?.port ?? 8096), entry, libraryData?.jellyfin?.serverId)),
+          openInBrowser(jellyfinItemUrl(serviceUrl(part.port), entry, libraryData?.jellyfin?.serverId)),
         );
         button.disabled = part?.state === 'down';
         return button;

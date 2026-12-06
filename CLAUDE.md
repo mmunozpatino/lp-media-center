@@ -45,7 +45,10 @@ instalada, el arranque real con Windows y el aspecto del ícono en la bandeja.
 npm ni framework. La interfaz es un solo archivo, sin framework. La app y el backend no tienen dependencias
 en ejecución. Electron y Capacitor son la base de cada app; electron-builder y las herramientas de Capacitor son solo para construir.
 
-- `backend/server.js`: todo el backend, con los puertos y las rutas al principio.
+- `backend/server.js`: todo el backend, con las rutas al principio.
+- `backend/ports.cjs`: único módulo aparte del backend (lo comparten el backend, con `import`, y Electron, con `require`;
+  por eso es CommonJS). Dice dónde está la configuración del bot y qué puerto usa cada programa (ver "Configuración del bot
+  y puertos").
 - `ui/index.html`: toda la interfaz, la misma en Windows y Android. Solo su sección "Conexión" conoce la dirección
   de la PC, y ahí está la búsqueda. La sección "Protocolo" no toca el DOM y se prueba con Node.
 - `android/`: proyecto de Capacitor. `LpNetworkPlugin.java` da la IP del Wi-Fi y abre webs en el navegador. No se importa
@@ -65,6 +68,26 @@ en ejecución. Electron y Capacitor son la base de cada app; electron-builder y 
   programa (ver "Actualizar Radarr, Sonarr y Prowlarr").
 - `GET /api/library` y `GET /api/library/<movie|tv>/<id>`: la sección Library (ver "Qué hace la app"). Solo GET, con la sesión de
   siempre desde la red.
+
+## Configuración del bot y puertos
+Contrato común con pelis-bot, media-bot y lp-jellyfin-admin (2026-12-05). Código en `backend/ports.cjs`, tests en
+`test/ports.test.js` (siempre con carpetas temporales, nunca la carpeta real del usuario).
+- **Ruta:** `%USERPROFILE%\.cine-vault\config.json` (carpeta oculta; en Linux `~/.cine-vault/config.json`). Si no existe y la
+  vieja `%USERPROFILE%\.pelis-bot\config.json` sí, se usa la vieja. Si existe la nueva pero está rota, no se cae a la vieja.
+  **LP Cine Vault solo lee este archivo:** no crea `.cine-vault`, no copia ni toca la vieja (la migración la hacen las partes
+  que escriben ahí). Se busca en cada lectura (`findBotConfig`), así la mudanza se ve sin reiniciar.
+- **Puertos (`ports`, opcional):** `jellyfin`, `radarr`, `sonarr`, `prowlarr`, `qbittorrent`, `bazarr` y `seerr`, cada uno un
+  entero entre 1024 y 65535. Si falta o no es válido (texto, decimal, fuera de rango), el de siempre: Jellyfin 8096, Radarr
+  7878, Sonarr 8989, Prowlarr 9696, qBittorrent 8080, Bazarr 6767, Seerr 5055. Siempre en 127.0.0.1. El 8787 propio no cambia.
+- **Cuándo se leen:** `currentPorts()` relee el archivo como mucho cada 5 s. En el backend, `port` y `url` de cada servicio de
+  `DEFAULT_CONFIG.services` son getters (`localService`), así que todo lo que arma direcciones (estado, colas, qBittorrent,
+  pausa, Library, Jellyfin, actualizar, borrar, importar, detector) usa el puerto vigente sin reiniciar.
+- **Android y la interfaz** nunca leen el archivo: cada parte de `/api/status` trae su `port`, y la flecha, "Abrir Seerr" y
+  "Abrir en Jellyfin" arman la dirección con él (sin `port`, "Abrir en Jellyfin" no aparece).
+- **Electron:** `electron/seerr-url.cjs` toma los puertos de `ports.cjs` en cada pedido para decidir qué webs abre.
+- **Scripts de PowerShell:** `scripts/firewall.ps1` (regla `Seerr (Tailscale)`) y `scripts/set-jellyfin-key.ps1` leen el
+  puerto con la misma regla. Si Seerr cambia de puerto, hay que volver a correr `firewall.ps1` (con administrador y el OK de la
+  usuaria) para que la regla de Tailscale lo siga.
 
 ## Seguridad del backend
 Escucha en `0.0.0.0`, solo IPv4, porque la PC tiene IPv6 público.
@@ -161,7 +184,7 @@ Recientes y Biblioteca. No tiene "buscar otra versión": la usuaria no lo pidió
   `telegram`, y la papelera usa el id `cola-<movie|tv>-<tmdbId>` (o `radarr-|sonarr-<id>`) del borrado de siempre, que vuelve a
   comprobar todo. Si no: `none` ("Sin pedido"), sin papelera, y el borrado igual lo rechaza con 409 (está en los tests).
   Borrar una tarjeta de serie borra todos los episodios pedidos de esa serie, como en Requests: el diálogo lista los archivos.
-- **Abrir en Jellyfin:** `<dirección que usa la app>:8096/web/#/details?id=&serverId=`, con el item buscado por carpeta y después
+- **Abrir en Jellyfin:** `<dirección que usa la app>:<puerto de Jellyfin>/web/#/details?id=&serverId=`, con el item buscado por carpeta y después
   por TMDB o TVDB. Sin clave o sin encontrarlo, abre `#/search?query=<título>`. Pasa por `window.open(url, 'navegador')` y
   `isServiceUrl`, sin cambios en `electron/seerr-url.cjs`. Las dos rutas salen de la web de Jellyfin 12.4 de esta PC.
 - **Ver detalles (`/api/library/<movie|tv>/<id>[?files=…]`):** se pide al abrir el panel. Torrent (el `grabbed` con el mismo
@@ -187,7 +210,7 @@ solo ella controla la app. `createRequestRemover` en `backend/server.js`, tests 
   entera, solo si todos sus archivos entraron así. Si no, borra esos episodios y deja de monitorear los pedidos que faltan.
   Todo archivo tiene que estar dentro de la carpeta del título. Si algo no cumple, 409 y no se toca nada.
 - **Pasos, en orden, cortando en el primero que falle y diciendo qué quedó hecho:** buzón del bot
-  (`POST /api/requests|series/requests/<id>/cancel` con `mailboxUrl` y `mailboxKey` de `%USERPROFILE%\.pelis-bot\config.json`, que
+  (`POST /api/requests|series/requests/<id>/cancel` con `mailboxUrl` y `mailboxKey` de `%USERPROFILE%\.cine-vault\config.json` (o la vieja `.pelis-bot`), que
   nunca salen de la PC; si responde `cancelled: false`, vuelve a mirar Radarr o Sonarr tres veces cada 5 s; si el buzón todavía no
   lo acepta, lo dice y no sigue), Seerr (`DELETE /api/v1/request/<id>`), cola (`removeFromClient=true`), Radarr o Sonarr
   (`deleteFiles=true`) y Jellyfin (`POST /Library/Refresh`).
@@ -270,7 +293,7 @@ el botón explica qué activar.
   leer claves ni tocar nada: los programas web cuentan como prendidos si su puerto responde algo en `/` (aunque sea 401);
   el bot, por el `node.exe` con `agent.js` (la sonda de siempre); Tailscale, por `tailscale status` (desconectado = apagado).
   Responde `{ servers: { <id>: { running, installed } } }`; `installed` solo mira si existe un archivo (`config.xml` o
-  `config.yaml`, `settings.json` de Seerr, el `.exe` de qBittorrent, Jellyfin o Tailscale, `~/.pelis-bot/config.json`), sin
+  `config.yaml`, `settings.json` de Seerr, el `.exe` de qBittorrent, Jellyfin o Tailscale, `~/.cine-vault/config.json` o el viejo `~/.pelis-bot/config.json`), sin
   abrirlo. Dos pedidos simultáneos comparten la búsqueda. Lo apagado no se consulta, salvo acá, que es a pedido.
 - **Pantalla del asistente:** primero "Buscando programas en esta PC…" con el carrete del splash girando y la barra, al menos
   3,5 s aunque termine antes (pedido de la usuaria: que el primer arranque se vea buscando; "Buscar de nuevo", 1,5 s).
@@ -362,10 +385,11 @@ WebView tardó 750 ms. Solo sale sola en subredes donde ya encontró la PC; en o
   Seerr `pending` es solo lo que espera aprobación. El título sale de `/api/v1/movie/<tmdbId>` o `/tv/<tmdbId>`. A la
   interfaz solo llega `displayName`, nunca el mail.
 - **Flecha de cada programa:** abre su web en el navegador del sistema con `window.open(url, 'navegador')`.
-  `electron/seerr-url.cjs` solo deja pasar los puertos de los programas en direcciones privadas.
+  `electron/seerr-url.cjs` solo deja pasar los puertos de los programas (los de `config.ports`) en direcciones privadas.
 
 ## De dónde sale cada estado
-Solo `127.0.0.1` desde el backend. Lo marcado como comprobado se probó el 2026-11-05.
+Solo `127.0.0.1` desde el backend. Lo marcado como comprobado se probó el 2026-11-05. Los puertos de la tabla son los de
+siempre; `ports` en la configuración del bot los puede cambiar (ver "Configuración del bot y puertos").
 
 | Parte | Puerto | Cómo | Clave | Comprobado |
 |---|---|---|---|---|
@@ -396,7 +420,7 @@ Solo `127.0.0.1` desde el backend. Lo marcado como comprobado se probó el 2026-
 ## Antes de usarla
 Requieren OK del usuario:
 - **Firewall, con permisos de administrador:** puerto del backend solo desde `192.168.1.0/24`,
-  `100.64.0.0/10` y `fd7a:115c:a1e0::/48`, en perfil Privado. Además, `Seerr (Tailscale)` para 5055.
+  `100.64.0.0/10` y `fd7a:115c:a1e0::/48`, en perfil Privado. Además, `Seerr (Tailscale)` para el puerto de Seerr (5055 o `ports.seerr`).
 - **Herramientas:** no hace falta instalar nada. Android Studio trae el JDK en `jbr`, y el SDK y el emulador `Pixel_10_Pro` ya están.
 
 Los hace el usuario:
