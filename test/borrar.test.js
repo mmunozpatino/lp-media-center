@@ -350,6 +350,38 @@ describe('lo que espera en el buzón', () => {
     assert.equal(asked[0][1], 'Bearer clave-buzon');
   });
 
+  test('modo simple del bot: acepta el buzón en esta PC y ningún otro http', async () => {
+    const { isAllowedMailboxUrl, isLocalMailboxUrl } = await import('../backend/server.js');
+    for (const url of ['https://buzon.example', 'https://buzon.example/', 'http://127.0.0.1:8790', 'http://localhost:8790', 'http://LOCALHOST:8790/', 'http://127.0.0.1']) {
+      assert.equal(isAllowedMailboxUrl(url), true, url);
+    }
+    for (const url of ['http://192.168.0.10:8790', 'http://evil.com', 'http://127.0.0.1.evil.com', 'http://127.0.0.1.evil.com:8790', 'http://localhost.evil.com:8790',
+      'http://127.0.0.1@evil.com', 'http://evil.com/?x=http://127.0.0.1', 'http://127.0.0.2:8790', 'http://[::1]:8790', 'http://127.0.0.1:99999', 'ftp://127.0.0.1', 'https:/x', '', null, 42]) {
+      assert.equal(isAllowedMailboxUrl(url), false, String(url));
+    }
+    assert.equal(isLocalMailboxUrl('https://buzon.example'), false);
+    assert.equal(isLocalMailboxUrl('http://127.0.0.1:8790'), true);
+  });
+
+  test('con el buzón en esta PC lo lee igual y el bot dice que es el simple; con otro http, no pregunta', async () => {
+    const { createMailboxReader } = await import('../backend/server.js');
+    const local = path.join(tmp, 'buzon-local.json');
+    fs.writeFileSync(local, JSON.stringify({ mailboxUrl: 'http://127.0.0.1:8790', mailboxKey: 'clave-buzon' }));
+    const asked = [];
+    const read = createMailboxReader({ file: local, fetchImpl: async (url) => (asked.push(url), Response.json({ movies: [], series: [] })) });
+    assert.deepEqual(await read(), { movies: [], series: [] });
+    assert.deepEqual(asked, ['http://127.0.0.1:8790/api/waiting']);
+    assert.equal(read.isLocal(), true);
+
+    const lan = path.join(tmp, 'buzon-lan.json');
+    fs.writeFileSync(lan, JSON.stringify({ mailboxUrl: 'http://192.168.0.10:8790', mailboxKey: 'clave-buzon' }));
+    const other = createMailboxReader({ file: lan, fetchImpl: async (url) => (asked.push(url), Response.json({ movies: [], series: [] })) });
+    assert.equal(await other(), null);
+    assert.equal(other.isLocal(), false);
+    assert.equal(asked.length, 1, 'la clave no viaja a otra dirección');
+    assert.equal(createMailboxReader({ file: mailboxFile }).isLocal(), false, 'el de Cloudflare no es el simple');
+  });
+
   test('suma lo del buzón como pedido de Telegram, distinguiendo películas y series, sin repetir', async () => {
     const { waitingInMailbox } = await import('../backend/server.js');
     const requests = { items: [{ kind: 'movie', tmdbId: 1 }], total: 1, error: null };

@@ -861,10 +861,41 @@ async function probePart({ id, name }, config, run) {
 // programa de la PC. Es una consulta a internet, así que se repite como mucho una vez por minuto. Si el buzón no
 // responde o todavía no tiene /api/waiting publicado, no se muestra nada de ahí.
 
+// The bot's "simple mode" (no Cloudflare) serves the same mailbox from the PC's bot program, on loopback only.
+const LOCAL_MAILBOX = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?:\/[^\s?#@]*)?$/i;
+
+/** The bot's mailbox on this PC (simple mode): exactly http://127.0.0.1[:port] or http://localhost[:port]. */
+export function isLocalMailboxUrl(url) {
+  const match = typeof url === 'string' ? LOCAL_MAILBOX.exec(url) : null;
+  if (!match) return false;
+  const port = match[1] === undefined ? 80 : Number(match[1]);
+  return port >= 1 && port <= 65535;
+}
+
+/** Where the backend may send the mailbox key: any https address, or the local mailbox of simple mode. */
+export function isAllowedMailboxUrl(url) {
+  if (typeof url !== 'string') return false;
+  if (isLocalMailboxUrl(url)) return true;
+  try {
+    return /^https:\/\//i.test(url) && new URL(url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function createMailboxReader({ file = botConfigFile, fetchImpl = fetch, now = Date.now, everyMs = 60_000, timeoutMs = 5000 } = {}) {
   let cache = null;
   let cachedAt = -Infinity;
-  return async function readWaiting() {
+  /** True if the bot's config points at the mailbox on this PC (simple mode). Never says the address itself. */
+  function isLocal() {
+    try {
+      const configFile = resolveFile(file);
+      return Boolean(configFile) && isLocalMailboxUrl(JSON.parse(readFileSync(configFile, 'utf8')).mailboxUrl);
+    } catch {
+      return false;
+    }
+  }
+  return Object.assign(async function readWaiting() {
     if (now() - cachedAt < everyMs) return cache;
     cachedAt = now();
     cache = null;
@@ -872,7 +903,7 @@ export function createMailboxReader({ file = botConfigFile, fetchImpl = fetch, n
       const configFile = resolveFile(file);
       if (!configFile) return null;
       const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(configFile, 'utf8'));
-      if (typeof mailboxUrl !== 'string' || !/^https:\/\//.test(mailboxUrl) || !mailboxKey) return null;
+      if (!isAllowedMailboxUrl(mailboxUrl) || !mailboxKey) return null;
       const response = await fetchImpl(`${mailboxUrl.replace(/\/+$/, '')}/api/waiting`, {
         headers: { Authorization: `Bearer ${mailboxKey}` },
         redirect: 'manual',
@@ -885,7 +916,7 @@ export function createMailboxReader({ file = botConfigFile, fetchImpl = fetch, n
       cache = null;
     }
     return cache;
-  };
+  }, { isLocal });
 }
 
 /** Suma lo que espera en el buzón, salvo lo que ya aparece por otro lado. */
@@ -975,6 +1006,8 @@ export function createCollector(
     // Without "control", no part offers its stop and start buttons.
     if (!can('control')) for (const part of parts) part.control = null;
     for (const part of parts) {
+      // The bot's simple mode: its mailbox lives on this PC instead of Cloudflare.
+      if (part.id === 'bot' && part.state !== 'down' && mailbox?.isLocal?.()) part.detail = `Bot simple (en esta PC). ${part.detail ?? ''}`.trim();
       if (updates) updates.annotate(part, { canControl: can('control') });
       for (const issue of part.issues ?? []) delete issue.source;
     }
@@ -2054,7 +2087,7 @@ export function createRequestRemover(
       const configFile = resolveFile(mailboxConfigFile);
       if (!configFile) return null;
       const { mailboxUrl, mailboxKey } = JSON.parse(readFileSync(configFile, 'utf8'));
-      if (typeof mailboxUrl !== 'string' || !/^https:\/\//.test(mailboxUrl) || typeof mailboxKey !== 'string' || !mailboxKey) return null;
+      if (!isAllowedMailboxUrl(mailboxUrl) || typeof mailboxKey !== 'string' || !mailboxKey) return null;
       return { url: mailboxUrl.replace(/\/+$/, ''), key: mailboxKey };
     } catch {
       return null;

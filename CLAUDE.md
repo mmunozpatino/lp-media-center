@@ -219,6 +219,12 @@ solo ella controla la app. `createRequestRemover` en `backend/server.js`, tests 
   minuto, y `waitingInMailbox` lo suma a `requests` con estado `waiting` e id `buzon-…`. Nunca `/api/pending` ni
   `/api/series/pending`: guardan además la señal de vida del programa de la PC (`agent_seen`). Al 2026-11-09, `/api/waiting` está
   escrito en pelis-bot pero sin publicar: responde 404 y la app no muestra nada de ahí.
+- **Dirección del buzón (`isAllowedMailboxUrl`, 2026-12-06):** la clave solo viaja a una dirección `https`, o al buzón del
+  **modo simple** del bot (sin Cloudflare: el programa de la PC sirve las mismas rutas en loopback), que se acepta solo como
+  `http://127.0.0.1[:puerto]` o `http://localhost[:puerto]` exactos (`isLocalMailboxUrl`). Cualquier otro `http` (LAN,
+  `127.0.0.1.evil.com`, con usuario) se rechaza y no se pregunta nada. La usan `createMailboxReader` y `readMailbox` del borrado.
+  En modo simple, la tarjeta del bot prendido dice "Bot simple (en esta PC)" (`readWaiting.isLocal()`); la dirección nunca
+  llega a la app. Tests en `test/borrar.test.js` y `test/backend.test.js`. Sin probar contra el modo simple real.
 - **Sin probar en real:** solo con programas simulados. Probarlo solo con un pedido que elija la usuaria: es irreversible.
 
 **Pantalla de carga:** `#splash` tapa todo al abrir, con el carrete girando y "Conectando con la PC…" (en el celu, "Buscando la

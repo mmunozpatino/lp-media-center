@@ -381,6 +381,17 @@ describe('estado de cada parte', () => {
     assert.equal(botProcessKind(null), null);
   });
 
+  it('con el buzón en esta PC, la tarjeta del bot dice que es el bot simple', async () => {
+    const config = await buildConfig();
+    const mailbox = (local) => Object.assign(async () => null, { isLocal: () => local });
+    const simple = await createCollector(config, { run: fakeRun(), mailbox: mailbox(true), lanIp: async () => null })();
+    assert.match(partOf(simple, 'bot').detail, /^Bot simple \(en esta PC\)\. Proceso activo/);
+    const cloud = await createCollector(config, { run: fakeRun(), mailbox: mailbox(false), lanIp: async () => null })();
+    assert.doesNotMatch(partOf(cloud, 'bot').detail, /simple/);
+    const down = await createCollector(config, { run: fakeRun({ nodes: '' }), mailbox: mailbox(true), lanIp: async () => null })();
+    assert.doesNotMatch(partOf(down, 'bot').detail ?? '', /simple/, 'apagado no dice nada');
+  });
+
   it('el bot instalado muestra la versión de su version.txt; el de desarrollo, ninguna', async () => {
     const config = await buildConfig();
     const folder = path.join(tmp, 'LP-CineVault-Bot');
