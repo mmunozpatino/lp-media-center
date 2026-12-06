@@ -3959,8 +3959,8 @@
         return button;
       }
 
-      async function postJson(path, body) {
-        const response = await apiRequest(pcHost, path, { method: 'POST', body, timeoutMs: 120000 });
+      async function postJson(path, body, timeoutMs = 120000) {
+        const response = await apiRequest(pcHost, path, { method: 'POST', body, timeoutMs });
         let json = {};
         try {
           json = await response.json();
@@ -5238,6 +5238,27 @@
       /** Color of the update line: still going, done or failed. */
       const updateTone = (job) => (isUpdateRunning(job) ? 'progress' : job?.ok ? 'ok' : 'failed');
 
+      /** The notices of a part: the plain ones, and the one with a "Solucionar" button (download folder), if any. */
+      function splitPartIssues(issues) {
+        const list = Array.isArray(issues) ? issues : [];
+        return {
+          plain: list.filter((issue) => issue.fix !== 'downloadFolder').map((issue) => issue.message),
+          folderFix: list.find((issue) => issue.fix === 'downloadFolder') ?? null,
+        };
+      }
+
+      /** What "Solucionar" does, said before doing it. On the phone, the permission is left for the PC. */
+      function folderFixIntro(name, mobile) {
+        const steps = [
+          `Le pido a ${name} que revise de nuevo: después de prender o actualizar, el aviso suele ser pasajero.`,
+          'Si sigue y falta la carpeta de descargas de qBittorrent, la creo (solo dentro de la carpeta de descargas).',
+          mobile
+            ? 'Si todavía sigue, hay que darle permiso a la carpeta desde la app de la PC, porque Windows pide permiso de administrador.'
+            : `Si todavía sigue, te explico qué permiso falta y, si aceptás, se lo doy a la cuenta del servicio ${name} solo sobre esa carpeta (Windows pide permiso de administrador).`,
+        ];
+        return { title: `${name} no ve la carpeta de descargas`, steps, note: 'Nunca se toca la biblioteca.' };
+      }
+
       // --- Fin de textos ---
 
       // --- Dibujo ---
@@ -5764,7 +5785,8 @@
           part.version ? el('p', 'muted small', `Versión ${part.version}`) : null,
           stateNote ? el('p', 'muted small', stateNote) : null,
           part.detail ? el('p', 'muted small', part.detail) : null,
-          issueList(part.issues.map((issue) => issue.message)),
+          issueList(splitPartIssues(part.issues).plain),
+          folderFixSection(part),
           updateSection(part),
           el('div', 'part-spark', el('p', 'note', 'Disponibilidad'), tinted(partSpark(part), partColor(part))),
           partFooter(part),
@@ -5800,6 +5822,92 @@
           note && !part.update.canInstall ? issueList([note]) : null,
           job ? el('p', `action-result ${updateTone(job)}`, job.message) : null,
         );
+      }
+
+      /** Radarr's or Sonarr's "cannot see the download folder" notice, with its "Solucionar" button. */
+      function folderFixSection(part) {
+        const { folderFix } = splitPartIssues(part.issues);
+        if (!folderFix) return null;
+        const button = el('button', 'button primary part-action', 'Solucionar');
+        button.type = 'button';
+        button.disabled = part.state === 'down';
+        button.addEventListener('click', () => openFolderFixDialog(part));
+        return el('div', 'part-update', issueList([folderFix.message]), el('div', 'part-footer', button));
+      }
+
+      /** a and b from any device; c (permission with UAC) only from the PC, with the administrator password. */
+      function openFolderFixDialog(part) {
+        const dialog = $('delete-dialog');
+        const body = $('delete-body');
+        const actions = $('delete-actions');
+        const close = () => {
+          dialog.close();
+          refresh();
+        };
+        const route = '/api/parts/' + encodeURIComponent(part.id) + '/fix-download-folder';
+        const intro = folderFixIntro(part.name, isMobile);
+        setDialogBadge('shield-check', false);
+        $('delete-kicker').textContent = 'Solucionar';
+        $('delete-title').textContent = intro.title;
+        const error = el('p', 'action-result failed');
+        const start = actionButton('Revisar', async () => {
+          await runForm(start, error, async () => {
+            const { status, json } = await postJson(route, { step: 'check' }, 300000);
+            if (status !== 200) throw new Error(json.error ?? 'No se pudo revisar');
+            showResult(json);
+          }, 'Revisando…');
+        }, true);
+        body.replaceChildren(
+          el('p', null, 'Esto es lo que voy a hacer, en orden, y paro apenas el aviso desaparece:'),
+          el('ul', 'delete-steps', ...intro.steps.map((step) => el('li', null, step))),
+          el('p', 'muted small', intro.note),
+          error,
+        );
+        actions.replaceChildren(actionButton('Cancelar', () => dialog.close()), start);
+        dialog.showModal();
+
+        function doneList(done) {
+          return done?.length ? el('ul', 'delete-steps delete-result', ...done.map((line) => el('li', null, '✓ ' + line))) : null;
+        }
+
+        function showResult(result) {
+          const nodes = [doneList(result.done), el('p', result.fixed ? 'action-result ok' : null, result.message)];
+          if (!result.canGrant || result.fixed) {
+            body.replaceChildren(...nodes.filter(Boolean));
+            actions.replaceChildren(actionButton('Listo', close, true));
+            return;
+          }
+          if (isMobile) {
+            nodes.push(el('p', 'muted small', 'Abrí ' + PRODUCT_NAME + ' en la PC y tocá "Solucionar" en la tarjeta de ' + part.name + '.'));
+            body.replaceChildren(...nodes.filter(Boolean));
+            actions.replaceChildren(actionButton('Listo', close, true));
+            return;
+          }
+          const password = field(adminPasswordLabel(), 'password');
+          password.input.autocomplete = 'current-password';
+          const failure = el('p', 'action-result failed');
+          nodes.push(
+            el('p', null, 'Si aceptás, se le da permiso de Modificar a ' + result.account + ' solo sobre esta carpeta, sin tocar ninguna otra:'),
+            el('div', 'delete-files', el('code', null, result.folder)),
+            el('p', 'muted small', 'Windows va a mostrar su cartel de permiso de administrador. Después le pido a ' + part.name + ' que revise de nuevo.'),
+            password.node,
+            failure,
+          );
+          body.replaceChildren(...nodes.filter(Boolean));
+          const grant = actionButton('Dar permiso', async () => {
+            await runForm(grant, failure, async () => {
+              const { status, json } = await postJson(route, { step: 'grant', password: password.input.value }, 300000);
+              if (status !== 200) throw new Error(json.error ?? 'No se pudo dar el permiso');
+              body.replaceChildren(...[doneList(json.done), el('p', json.fixed ? 'action-result ok' : null, json.message)].filter(Boolean));
+              actions.replaceChildren(actionButton('Listo', close, true));
+            }, 'Esperando a Windows…');
+          }, true);
+          password.input.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') grant.click();
+          });
+          actions.replaceChildren(actionButton('Cancelar', close), grant);
+          password.input.focus();
+        }
       }
 
       function partFooter(part) {

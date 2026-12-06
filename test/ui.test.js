@@ -7,9 +7,9 @@ import { describe, it } from 'node:test';
 // La interfaz es un solo HTML: se prueba la sección de textos, que no toca el DOM.
 const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
 const textos = /--- Textos ---([\s\S]*)\/\/ --- Fin de textos ---/.exec(html)[1];
-const { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone } =
+const { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone, splitPartIssues, folderFixIntro } =
   new Function(
-    `${textos}; return { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone };`,
+    `${textos}; return { isNewerVersion, releaseDownloadUrl, changeCount, changelogDate, changelogVersions, newsTitle, newsToShow, releaseTitles, PART_PURPOSE, PRODUCT_NAME, actionLabel, addSample, availableAction, brandParts, describeChange, deviceKind, diskName, diskPercent, disksMeta, downloadLabel, downloadsMeta, downloadsToday, formatBytes, formatSpeed, formatTimeLeft, formatUptime, globalStatus, lastUpdateText, partUptime, partsForAction, partsMeta, posterUrl, requestFacts, requestsMeta, servicesHealth, servicesMonitored, servicesOnline, sparkPath, sparkPoints, stateLabel, statusWord, storageUsage, summarize, timeAgo, transferNote, languageName, languageList, matchesLibrarySearch, episodesLabel, arrivalDate, libraryFacts, jellyfinItemUrl, subtitlesText, shortVersion, isUpdateRunning, updateButtonLabel, updateNote, updateQuestion, updateTone, splitPartIssues, folderFixIntro };`,
   )();
 
 const require = createRequire(import.meta.url);
@@ -25,6 +25,24 @@ const { isReleaseUrl, isSeerrUrl, isServiceUrl } = require('../electron/seerr-ur
 const { DEFAULT_PORTS } = require('../backend/ports.cjs');
 const { backendScriptPath } = require('../electron/backend.cjs');
 const { releaseNotes } = await import('../scripts/changelog.mjs');
+
+describe('Solucionar la carpeta de descargas', () => {
+  it('separa el aviso con botón de los demás', () => {
+    const issues = [{ message: 'Sin espacio' }, { message: 'Radarr no puede ver la carpeta de descargas', fix: 'downloadFolder' }];
+    assert.deepEqual(splitPartIssues(issues), { plain: ['Sin espacio'], folderFix: issues[1] });
+    assert.deepEqual(splitPartIssues(undefined), { plain: [], folderFix: null });
+  });
+
+  it('dice antes qué va a hacer; en el celu, que el permiso es desde la PC', () => {
+    const pc = folderFixIntro('Radarr', false);
+    const phone = folderFixIntro('Radarr', true);
+    assert.equal(pc.title, 'Radarr no ve la carpeta de descargas');
+    assert.equal(pc.steps.length, 3);
+    assert.match(pc.steps[2], /cuenta del servicio Radarr solo sobre esa carpeta/);
+    assert.match(phone.steps[2], /desde la app de la PC/);
+    assert.match(pc.note, /biblioteca/);
+  });
+});
 
 describe('textos de la interfaz', () => {
   it('formatea tamaños', () => {

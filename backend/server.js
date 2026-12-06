@@ -321,7 +321,7 @@ async function arrPart(service, apiVersion, config) {
   try {
     const health = await getJson(`${base}/health`, options);
     // `source` lets the collector drop the "new update" notice when the card already offers the update; it never reaches the app.
-    const issues = health.map((item) => ({ level: item.type ?? 'warning', message: item.message ?? '', source: item.source ?? null }));
+    const issues = health.map((item) => downloadFolderIssue(service.name, item) ?? { level: item.type ?? 'warning', message: item.message ?? '', source: item.source ?? null });
     const serious = issues.filter((issue) => issue.level !== 'notice' && issue.level !== 'ok');
     return { state: stateFromIssues(serious), version, startedAt, detail: null, issues };
   } catch (error) {
@@ -329,9 +329,25 @@ async function arrPart(service, apiVersion, config) {
   }
 }
 
+// Radarr's and Sonarr's health check about the download client's folder (for example "Download client qBittorrent
+// places downloads in … but Radarr cannot see this directory"). Recognized by its `source`, never by the English text.
+export const DOWNLOAD_FOLDER_SOURCE = 'RemotePathMappingCheck';
+const FOLDER_FIX_PROGRAMS = { radarr: 'Radarr', sonarr: 'Sonarr' };
+
+/** The Spanish notice with its "Solucionar" button (`fix`), or null if the health item is something else. */
+function downloadFolderIssue(name, item) {
+  if (!name || item?.source !== DOWNLOAD_FOLDER_SOURCE) return null;
+  return {
+    level: item.type ?? 'warning',
+    message: `${name} no puede ver la carpeta de descargas de qBittorrent. Puede ser pasajero (recién prendido o actualizado) o un permiso que falta en la carpeta.`,
+    source: item.source,
+    fix: 'downloadFolder',
+  };
+}
+
 const PROBES = {
-  radarr: (config) => arrPart(config.services.radarr, 'v3', config),
-  sonarr: (config) => arrPart(config.services.sonarr, 'v3', config),
+  radarr: (config) => arrPart({ ...config.services.radarr, name: 'Radarr' }, 'v3', config),
+  sonarr: (config) => arrPart({ ...config.services.sonarr, name: 'Sonarr' }, 'v3', config),
   prowlarr: (config) => arrPart(config.services.prowlarr, 'v1', config),
 
   async bazarr(config) {
@@ -2329,6 +2345,277 @@ export function createImporter(config, { fetchImpl = fetch } = {}) {
   };
 }
 
+// --- Fix Radarr's or Sonarr's "cannot see the download folder" notice (pedido de la usuaria el 2026-12-06) ---
+// In order, stopping as soon as the notice is gone:
+//   a. ask the program to check its health again (it can be a passing notice right after starting or updating);
+//   b. if the folder qBittorrent uses for that client's category is missing, create it, only inside qBittorrent's
+//      download folder;
+//   c. only from this PC, with the administrator password and Windows' UAC: give the service's account Modify on that
+//      folder alone, then check again.
+// Never inside the library (F:\Movies, F:\Series, or a root folder of Radarr or Sonarr), never a remote, network or
+// mapped path: those are explained and nothing is touched.
+
+const LIBRARY_ROOTS = ['F:\\Movies', 'F:\\Series'];
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const WELL_KNOWN_ACCOUNTS = new Map([
+  ['nt authority\\localservice', '*S-1-5-19'],
+  ['localservice', '*S-1-5-19'],
+  ['nt authority\\networkservice', '*S-1-5-20'],
+  ['networkservice', '*S-1-5-20'],
+]);
+// What may go inside the elevated command: no quotes, no PowerShell specials, no line breaks.
+const SAFE_FOLDER = /^[A-Za-z]:\\[^"'`$%;&|<>\r\n\t*?]*$/;
+const SAFE_ACCOUNT = /^[A-Za-z0-9 ._\\@-]{1,104}$/;
+
+/** Inside (or equal to) `root`, both Windows paths. */
+function isWithin(folder, root) {
+  const relative = path.win32.relative(path.win32.resolve(root), path.win32.resolve(folder));
+  return relative === '' || (!relative.startsWith('..') && !path.win32.isAbsolute(relative));
+}
+
+/** The account as icacls takes it, or null if it is LocalSystem (it can already see everything) or looks wrong. */
+export function serviceAccountForAcl(startName) {
+  const name = String(startName ?? '').trim();
+  const lower = name.toLowerCase();
+  if (!name || lower === 'localsystem' || lower === 'nt authority\\system') return null;
+  if (WELL_KNOWN_ACCOUNTS.has(lower)) return WELL_KNOWN_ACCOUNTS.get(lower);
+  return SAFE_ACCOUNT.test(name) ? name.replace(/^\.\\/, '') : null;
+}
+
+/** The PowerShell that runs icacls elevated (UAC) and says how it went: "exit:<code>" or "cancelled". */
+export function grantModifyScript(folder, account) {
+  if (!SAFE_FOLDER.test(folder) || !SAFE_ACCOUNT.test(account.replace(/^\*/, ''))) throw new Error('Ruta o cuenta inválida');
+  const args = `"${folder.replace(/\\+$/, '')}" /grant "${account}:(OI)(CI)M"`;
+  return (
+    "try { $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\icacls.exe') " +
+    `-ArgumentList '${args}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; Write-Output ('exit:' + $p.ExitCode) } ` +
+    "catch { Write-Output 'cancelled' }"
+  );
+}
+
+export function createFolderFixer(
+  config,
+  { fetchImpl = fetch, run = runCommand, exists = existsSync, mkdir = (folder) => mkdirSync(folder, { recursive: true }), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), checkWaitMs = 30000, pollMs = 1000, libraryRoots = LIBRARY_ROOTS } = {},
+) {
+  const busy = new Set();
+
+  async function call(url, { method = 'GET', headers = {}, body, what }) {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method,
+        redirect: 'manual',
+        headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(config.httpTimeoutMs * 3),
+      });
+    } catch {
+      throw new ProbeError('down', `${what} no responde`);
+    }
+    return response;
+  }
+
+  async function arr(id, pathname, options = {}) {
+    const service = config.services[id];
+    const key = await readXmlApiKey(service.keyFile);
+    const name = FOLDER_FIX_PROGRAMS[id];
+    const response = await call(`${service.url}/api/v3${pathname}`, { ...options, headers: { 'X-Api-Key': key }, what: name });
+    if (!response.ok) throw new ProbeError('error', `${name} respondió HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async function qbittorrent(pathname) {
+    const response = await call(`${config.services.qbittorrent.url}/api/v2${pathname}`, { what: 'qBittorrent' });
+    if (response.status === 403) throw new ProbeError('error', QBITTORRENT_NEEDS_BYPASS);
+    if (!response.ok) throw new ProbeError('error', `qBittorrent respondió HTTP ${response.status}`);
+    return response.json();
+  }
+
+  /** The notice as Radarr or Sonarr report it now, or null if it is gone. */
+  async function currentNotice(id) {
+    const health = await arr(id, '/health');
+    return (Array.isArray(health) ? health : []).find((item) => item?.source === DOWNLOAD_FOLDER_SOURCE) ?? null;
+  }
+
+  /** a. CheckHealth and wait for it to finish, then read the health again. */
+  async function recheck(id) {
+    const command = await arr(id, '/command', { method: 'POST', body: { name: 'CheckHealth' } });
+    const deadline = Date.now() + checkWaitMs;
+    while (command?.id !== undefined && Date.now() < deadline) {
+      await sleep(pollMs);
+      let state;
+      try {
+        state = await arr(id, `/command/${command.id}`);
+      } catch {
+        continue;
+      }
+      if (['completed', 'failed', 'aborted', 'cancelled'].includes(state?.status)) break;
+    }
+    return currentNotice(id);
+  }
+
+  /**
+   * The local folder qBittorrent uses for this program's client, checked against every rule. Answers
+   * { folder, root } or { stop: <why nothing is touched> }.
+   */
+  async function targetFolder(id, notice) {
+    const name = FOLDER_FIX_PROGRAMS[id];
+    const categoryField = id === 'radarr' ? 'movieCategory' : 'tvCategory';
+    const clients = (await arr(id, '/downloadclient')).filter((client) => client?.enable !== false && client?.implementation === 'QBittorrent');
+    if (!clients.length) return { stop: `${name} no tiene a qBittorrent como cliente de descargas: no sé qué carpeta revisar.` };
+    const fieldOf = (client, fieldName) => client.fields?.find((item) => item?.name === fieldName)?.value;
+    const remote = clients.filter((client) => !LOCAL_HOSTS.has(String(fieldOf(client, 'host') ?? '').toLowerCase()));
+    if (remote.length === clients.length) {
+      return { stop: `qBittorrent está en otra computadora para ${name}: la carpeta es de esa máquina y desde acá no se toca. Revisá ahí sus permisos o el mapeo de rutas en ${name}.` };
+    }
+    const mappings = await arr(id, '/remotepathmapping').catch(() => []);
+    if (Array.isArray(mappings) && mappings.length) {
+      return { stop: `${name} tiene mapeos de rutas remotas (Settings → Download Clients → Remote Path Mappings): la carpeta puede estar mapeada y no la toco. Revisá ese mapeo.` };
+    }
+    const preferences = await qbittorrent('/app/preferences');
+    const root = typeof preferences?.save_path === 'string' ? preferences.save_path.trim() : '';
+    if (!/^[A-Za-z]:[\\/]/.test(root)) return { stop: 'La carpeta de descargas de qBittorrent no es una carpeta de esta PC (es de red o remota): no toco nada.' };
+    const categories = await qbittorrent('/torrents/categories').catch(() => ({}));
+    const candidates = clients
+      .filter((client) => !remote.includes(client))
+      .map((client) => {
+        const category = String(fieldOf(client, categoryField) ?? '').trim();
+        if (!category) return path.win32.resolve(root);
+        const own = typeof categories?.[category]?.savePath === 'string' ? categories[category].savePath.trim() : '';
+        return path.win32.resolve(root, own || category);
+      });
+    // With more than one qBittorrent client, the one whose folder the notice names (only the path, not the wording).
+    const message = String(notice?.message ?? '').toLowerCase();
+    const named = [...new Set(candidates)].filter((folder) => message.includes(folder.toLowerCase()));
+    const unique = [...new Set(candidates)];
+    const folder = named.length === 1 ? named[0] : unique.length === 1 ? unique[0] : null;
+    if (!folder) return { stop: `${name} tiene varios clientes de qBittorrent y no sé cuál es el del aviso: no toco nada.` };
+    if (!/^[A-Za-z]:\\/.test(folder)) return { stop: `La carpeta ${folder} es de red o remota: no toco nada.` };
+    if (!exists(folder.slice(0, 3))) return { stop: `La carpeta ${folder} está en una unidad que no existe en esta PC (puede ser de red o mapeada): no toco nada.` };
+    if (!isWithin(folder, root)) return { stop: `La carpeta ${folder} queda fuera de la carpeta de descargas de qBittorrent (${path.win32.resolve(root)}): no toco nada.` };
+    const roots = await arr(id, '/rootfolder').catch(() => []);
+    const library = [...libraryRoots, ...(Array.isArray(roots) ? roots.map((item) => item?.path).filter((item) => typeof item === 'string') : [])];
+    if (library.some((libraryRoot) => isWithin(folder, libraryRoot) || isWithin(libraryRoot, folder))) {
+      return { stop: `La carpeta ${folder} toca la biblioteca: no se cambia nada ahí.` };
+    }
+    if (!SAFE_FOLDER.test(folder)) return { stop: `La carpeta ${folder} tiene caracteres raros: no la toco. Revisala a mano.` };
+    return { folder, root: path.win32.resolve(root) };
+  }
+
+  /** The account the Windows service runs as, ready for icacls, or { stop }. */
+  async function serviceAccount(id) {
+    const name = FOLDER_FIX_PROGRAMS[id];
+    let list;
+    try {
+      list = await powerShellList(
+        run,
+        `Get-CimInstance Win32_Service -Filter 'Name=''${name}''' | Select-Object StartName | ConvertTo-Json -Compress`,
+        { timeoutMs: config.commandTimeoutMs },
+      );
+    } catch {
+      return { stop: `No pude leer con qué cuenta corre el servicio ${name}.` };
+    }
+    const startName = list[0]?.StartName ?? null;
+    if (!startName) return { stop: `No encontré el servicio ${name} en Windows.` };
+    const account = serviceAccountForAcl(startName);
+    if (!account) {
+      return { stop: `El servicio ${name} corre como ${startName}, que ya puede ver todas las carpetas: un permiso no lo arregla. Revisá la carpeta y la configuración de qBittorrent.` };
+    }
+    return { account, accountName: startName };
+  }
+
+  async function guarded(id, work) {
+    const name = FOLDER_FIX_PROGRAMS[id];
+    if (!name) return [404, { error: 'No existe' }];
+    if (busy.has(id)) return [409, { error: `Ya estoy revisando ${name}` }];
+    busy.add(id);
+    try {
+      return await work(name);
+    } catch (error) {
+      return [502, { error: error.message || 'No se pudo' }];
+    } finally {
+      busy.delete(id);
+    }
+  }
+
+  const fixed = (message, done) => [200, { ok: true, fixed: true, message, done }];
+
+  return {
+    /** a and b, from any device. If it is still there, says what c would do (and that it is only from the PC). */
+    check(id) {
+      return guarded(id, async (name) => {
+        const done = [];
+        let notice = await recheck(id);
+        done.push(`Le pedí a ${name} que revise de nuevo.`);
+        if (!notice) return fixed(`Listo, era pasajero: ${name} ya ve la carpeta de descargas.`, done);
+        const target = await targetFolder(id, notice);
+        if (target.stop) return [200, { ok: false, fixed: false, canGrant: false, message: target.stop, done }];
+        if (!exists(target.folder)) {
+          try {
+            mkdir(target.folder);
+          } catch {
+            return [200, { ok: false, fixed: false, canGrant: false, message: `Faltaba la carpeta ${target.folder} y no la pude crear.`, done }];
+          }
+          done.push(`Faltaba la carpeta ${target.folder}: la creé.`);
+          notice = await recheck(id);
+          if (!notice) return fixed(`Listo: faltaba la carpeta ${target.folder} y ya la creé.`, done);
+        } else {
+          done.push(`La carpeta ${target.folder} existe.`);
+        }
+        const service = await serviceAccount(id);
+        if (service.stop) return [200, { ok: false, fixed: false, canGrant: false, message: service.stop, done }];
+        return [
+          200,
+          {
+            ok: false,
+            fixed: false,
+            canGrant: true,
+            folder: target.folder,
+            account: service.accountName,
+            message: `Sigue el aviso. Falta darle permiso de Modificar a ${service.accountName} (la cuenta del servicio ${name}) sobre ${target.folder}. Windows pide permiso de administrador, así que se hace desde la app de la PC.`,
+            done,
+          },
+        ];
+      });
+    },
+
+    /** c, only from this PC (checked in createApp, with the administrator password). Recomputes everything. */
+    grant(id) {
+      return guarded(id, async (name) => {
+        const done = [];
+        const notice = await recheck(id);
+        if (!notice) return fixed(`Listo, era pasajero: ${name} ya ve la carpeta de descargas.`, done);
+        const target = await targetFolder(id, notice);
+        if (target.stop) return [409, { error: target.stop }];
+        if (!exists(target.folder)) return [409, { error: `La carpeta ${target.folder} no existe: tocá "Solucionar" de nuevo para crearla.` }];
+        const service = await serviceAccount(id);
+        if (service.stop) return [409, { error: service.stop }];
+        let output;
+        try {
+          output = await runPowerShell(run, grantModifyScript(target.folder, service.account), { timeoutMs: 180000 });
+        } catch {
+          return [502, { error: 'Windows no pudo pedir el permiso de administrador.' }];
+        }
+        const result = String(output ?? '').trim();
+        if (result.includes('cancelled')) return [409, { error: 'Se canceló el permiso de administrador: no se cambió nada.' }];
+        if (!/exit:0\b/.test(result)) return [502, { error: `Windows no pudo cambiar el permiso de ${target.folder}.` }];
+        done.push(`Le di permiso de Modificar a ${service.accountName} sobre ${target.folder}.`);
+        if (!(await recheck(id))) return fixed(`Listo: ${name} ya ve la carpeta de descargas.`, done);
+        return [
+          200,
+          {
+            ok: false,
+            fixed: false,
+            canGrant: false,
+            message: `Le di el permiso, pero ${name} todavía no ve la carpeta. Probá reiniciarlo desde su tarjeta; si sigue, revisá la carpeta en qBittorrent.`,
+            done,
+          },
+        ];
+      });
+    },
+  };
+}
+
 // --- Jellyfin: acceso rápido, dispositivos, quién está mirando y actividad ---
 // Necesita una clave de API de Jellyfin (Panel → Claves de API) en ~/.lp-media-center/jellyfin.key. Es de administrador:
 // solo viaja en cabeceras hacia 127.0.0.1 y nunca sale en una respuesta ni en un registro. Autorizar un código de acceso
@@ -3056,6 +3343,7 @@ export function createApp(
     features = null,
     updates = null,
     detect = null,
+    folders = null,
   },
 ) {
   let inFlight = null;
@@ -3126,6 +3414,26 @@ export function createApp(
       if (post && origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
       if (functionOff('control') || serverOff(updateRoute[1])) return sendJson(res, 403, FEATURE_OFF);
       return sendJson(res, ...(post ? await updates.start(updateRoute[1]) : updates.status(updateRoute[1])));
+    }
+
+    // Radarr's or Sonarr's "cannot see the download folder": recheck and create the folder from any device; the
+    // permission (UAC on this PC) only from the PC's app and with the administrator password.
+    const folderRoute = /^\/api\/parts\/(radarr|sonarr)\/fix-download-folder$/.exec(pathname);
+    if (folderRoute && folders) {
+      if (!post) {
+        res.setHeader('Allow', 'POST');
+        return sendJson(res, 405, { error: 'Solo POST' });
+      }
+      if (origin === undefined) return sendJson(res, 403, { error: 'Origen no permitido' });
+      if (serverOff(folderRoute[1])) return sendJson(res, 403, FEATURE_OFF);
+      const body = await readJsonBody(req);
+      if (body?.step === 'grant') {
+        if (!isLocal || !auth) return sendJson(res, 403, { error: 'El permiso se da desde la app de la PC: Windows pide permiso de administrador ahí.', code: 'pc-only' });
+        const [status, verdict] = auth.verifyAdmin(body);
+        if (status !== 200) return sendJson(res, status, verdict);
+        return sendJson(res, ...(await folders.grant(folderRoute[1])));
+      }
+      return sendJson(res, ...(await folders.check(folderRoute[1])));
     }
 
     // Las acciones solo se aceptan de la app: sin Origin permitido no hay acción.
@@ -3283,6 +3591,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     library: createLibrary(DEFAULT_CONFIG, { features: features.read }),
     features,
     detect: createDetector(DEFAULT_CONFIG),
+    folders: createFolderFixer(DEFAULT_CONFIG),
   });
   try {
     await listen(server, HOST, PORT);

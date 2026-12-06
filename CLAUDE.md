@@ -271,6 +271,30 @@ available". `createUpdater` en `backend/server.js`, tests al final de `test/back
   mandó `ApplicationUpdate` a ninguno. Tampoco se comprobó que el actualizador, que corre como `LocalService`, pueda frenar y
   prender su propio servicio en esta PC: si no puede, el backend lo prende al final.
 
+**Solucionar "no ve la carpeta de descargas":** pedido de la usuaria el 2026-12-06, porque Radarr, recién actualizado a 7.0.3,
+mostró "Download client qBittorrent places downloads in … but Radarr cannot see this directory" (a los minutos se fue solo: era
+del arranque). `createFolderFixer` en `backend/server.js`, tests en `test/download-folder.test.js`, más uno de la sonda en
+`test/backend.test.js` y los textos en `test/ui.test.js`.
+- **Reconocerlo:** por `source` = `RemotePathMappingCheck` del `/health` de Radarr o Sonarr, nunca por el texto. La sonda lo
+  cambia por un aviso en español con `fix: 'downloadFolder'`, y la tarjeta muestra el botón "Solucionar" (`folderFixSection`).
+- **`POST /api/parts/<radarr|sonarr>/fix-download-folder`** con `{ step: 'check' }` (cualquier dispositivo, origen de la app):
+  a. comando `CheckHealth` y espera a que termine (hasta 30 s); si el aviso ya no está, "Listo, era pasajero";
+  b. si sigue, calcula la carpeta: `save_path` de qBittorrent (`/app/preferences`, necesita "Omitir autenticación para clientes
+  en localhost") más la categoría del cliente (`movieCategory` o `tvCategory`), o el `savePath` propio de la categoría
+  (`/torrents/categories`). Si no existe, la crea y revisa de nuevo; si sigue, lee el `StartName` del servicio
+  (`Win32_Service`) y responde `canGrant: true` con `folder` y `account`.
+- **`{ step: 'grant', password }`:** solo desde la app de la PC (`code: 'pc-only'` desde la red) y con `verifyAdmin`. Rehace todo
+  y corre `icacls "<carpeta>" /grant "<cuenta>:(OI)(CI)M"` con `Start-Process -Verb RunAs` (cartel de UAC; LocalService va como
+  `*S-1-5-19`, NetworkService `*S-1-5-20`). Cancelar el cartel no cambia nada. Después, `CheckHealth` otra vez.
+- **No toca nada y lo explica si:** qBittorrent está en otra máquina (host que no es `localhost`/`127.0.0.1`), hay mapeos de rutas
+  remotas, la carpeta es de red o está en una unidad que no existe, queda fuera del `save_path` de qBittorrent, toca la biblioteca
+  (`F:\Movies`, `F:\Series` o un root folder de Radarr o Sonarr), hay varios clientes de qBittorrent sin saber cuál (elige el que
+  nombra la ruta del aviso), o el servicio corre como LocalSystem (un permiso no lo arregla). La ruta y la cuenta pasan por listas
+  de caracteres permitidos antes de ir al comando elevado.
+- **En el celu:** hace a y b; para el permiso dice que se haga desde la app de la PC.
+- **Sin probar en real:** solo con dobles. No se mandó `CheckHealth` al Radarr real ni se cambió ningún permiso en esta PC; el
+  cartel de UAC lanzado desde el backend de la app instalada tampoco se probó.
+
 **Pausar descargas:** frena en qBittorrent lo que esté activo y guarda cuáles fueron en `~/.lp-media-center/pausa.json`, para que
 reanudar no arranque lo frenado a mano. Requiere activar en qBittorrent "Omitir autenticación para clientes en localhost"; sin eso,
 el botón explica qué activar.

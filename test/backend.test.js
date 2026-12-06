@@ -234,6 +234,25 @@ describe('estado de cada parte', () => {
     assert.match(partOf(status, 'sonarr').detail, /clave/);
   });
 
+  it('"no ve la carpeta de descargas" se reconoce por su origen y llega en español con su botón', async () => {
+    const english = 'Download client qBittorrent places downloads in D:\\Media\\Descargas\\radarr but Radarr cannot see this directory.';
+    const radarr = await fakeService(
+      arrRoutes('v3', { health: [{ source: 'RemotePathMappingCheck', type: 'error', message: english }, { source: 'Otro', type: 'warning', message: 'Sin espacio' }], queue: emptyQueue }),
+      KEYS.radarr,
+    );
+    // Same text from another check: no button, because it is recognized by its source, not by the wording.
+    const sonarr = await fakeService(arrRoutes('v3', { health: [{ source: 'IndexerCheck', type: 'warning', message: english }], queue: emptyQueue }), KEYS.sonarr);
+    const config = await buildConfig({ radarr: { url: radarr.url, port: radarr.port }, sonarr: { url: sonarr.url, port: sonarr.port } });
+    const status = await createCollector(config, { run: fakeRun(), lanIp: async () => null })();
+    const [folder, other] = partOf(status, 'radarr').issues;
+    assert.equal(folder.fix, 'downloadFolder');
+    assert.match(folder.message, /^Radarr no puede ver la carpeta de descargas/);
+    assert.equal(folder.source, undefined, 'el origen no llega a la app');
+    assert.deepEqual(other, { level: 'warning', message: 'Sin espacio' });
+    assert.equal(partOf(status, 'radarr').state, 'warning');
+    assert.equal(partOf(status, 'sonarr').issues[0].fix, undefined);
+  });
+
   it('los avisos de salud ponen la parte en advertencia; las notas no', async () => {
     const warned = await fakeService(
       arrRoutes('v3', { health: [{ type: 'warning', message: 'Sin espacio' }], queue: emptyQueue }),
