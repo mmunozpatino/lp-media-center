@@ -291,9 +291,9 @@ el botón explica qué activar.
 - **Buscar los programas (`GET /api/setup/detect`, `createDetector`):** como el resto de `/api/setup`, solo desde esta PC y
   con el origen de la app. Prueba todos los de `SERVER_IDS` a la vez, con timeouts cortos (1,5 s HTTP, 6 s comandos) y sin
   leer claves ni tocar nada: los programas web cuentan como prendidos si su puerto responde algo en `/` (aunque sea 401);
-  el bot, por el `node.exe` con `agent.js` (la sonda de siempre); Tailscale, por `tailscale status` (desconectado = apagado).
+  el bot, por su proceso (la sonda de siempre, ver "Proceso del bot"); Tailscale, por `tailscale status` (desconectado = apagado).
   Responde `{ servers: { <id>: { running, installed } } }`; `installed` solo mira si existe un archivo (`config.xml` o
-  `config.yaml`, `settings.json` de Seerr, el `.exe` de qBittorrent, Jellyfin o Tailscale, `~/.cine-vault/config.json` o el viejo `~/.pelis-bot/config.json`), sin
+  `config.yaml`, `settings.json` de Seerr, el `.exe` de qBittorrent, Jellyfin o Tailscale; para el bot, `~/.cine-vault/config.json`, el viejo `~/.pelis-bot/config.json` o su `cinevault-bot.exe` instalado), sin
   abrirlo. Dos pedidos simultáneos comparten la búsqueda. Lo apagado no se consulta, salvo acá, que es a pedido.
 - **Pantalla del asistente:** primero "Buscando programas en esta PC…" con el carrete del splash girando y la barra, al menos
   3,5 s aunque termine antes (pedido de la usuaria: que el primer arranque se vea buscando; "Buscar de nuevo", 1,5 s).
@@ -370,7 +370,7 @@ WebView tardó 750 ms. Solo sale sola en subredes donde ya encontró la PC; en o
 | qBittorrent | Pide cerrar; a los 15 s, fuerza | Abre el `.exe` por Explorer | Es de la sesión |
 | Jellyfin | Fuerza el cierre de la bandeja y del servidor | Abre la bandeja por Explorer | Es de la sesión |
 | Seerr | Termina su `node.exe` | Tarea `Seerr` | Es de la sesión |
-| Bot | Termina el `node.exe` de `agent.js` | Tarea `Pelis Bot Agent` | Es de la sesión |
+| Bot | Termina su proceso (`cinevault-bot.exe agent` o el `node.exe` de `agent.js`) | Tarea `Pelis Bot Agent` | Es de la sesión |
 
 - **Tailscale:** se conecta con `tailscale up` y se desconecta con `tailscale down`, sin tocar su servicio ni
   su configuración. No entra en "apagar todo", y el backend rechaza desconectarlo si el pedido llega por el propio
@@ -400,7 +400,7 @@ siempre; `ports` en la configuración del bot los puede cambiar (ver "Configurac
 | qBittorrent | 8080 | Si `/api/v2/app/version` responde 403 sin sesión, está vivo | Velocidades y torrents requieren su contraseña | Sí |
 | Jellyfin | 8096 | `/System/Info/Public`; quién está viendo requiere clave | La crea el usuario en Jellyfin | Parte pública |
 | Seerr | 5055 | `/api/v1/status`, `/api/v1/request/count` | `main.apiKey` en `C:\Seerr\app\config\settings.json` (donde lo arma el asistente de pelis-bot) o, si no existe, `C:\Develop\seerr\app\config\settings.json` (esta PC). Usa el primero que exista, como el desinstalador del asistente; frenarlo busca `\seerr\node\node.exe` con `-like`, que no distingue mayúsculas, así que sirve para las dos | Sí, solo la carpeta vieja |
-| Bot | - | Proceso `node.exe` con `agent.js` | - | Sí |
+| Bot | - | Su proceso (ver "Proceso del bot"); versión de `version.txt` si es el instalado | - | Desarrollo, sí; instalado, solo tests |
 | Tailscale | - | `C:\Program Files\Tailscale\tailscale.exe status --json` | - | Sí |
 | Discos | - | `Win32_LogicalDisk` por PowerShell; avisa con menos de 10% libre | - | Sí |
 
@@ -414,6 +414,16 @@ siempre; `ports` en la configuración del bot los puede cambiar (ver "Configurac
   usados salen del `openapi.json` oficial: `title`, `size`, `sizeleft`, `timeleft`, `status`,
   `trackedDownloadState`, `trackedDownloadStatus`, `statusMessages`, `errorMessage` y `downloadId`, más
   `movie`, `series` y `episode` con `includeMovie`, `includeSeries` e `includeEpisode`.
+- **Proceso del bot** (2026-12-06, cuando media-bot sumó su instalador `instalar-bot.exe`): `botProcessKind` e
+  `installedBotExe` en `backend/server.js`, tests en `test/backend.test.js` y `test/features.test.js`. Dos formas, las dos
+  arrancadas por la tarea `Pelis Bot Agent`:
+  - **Instalado:** `%LOCALAPPDATA%\Programs\LP-CineVault-Bot\cinevault-bot.exe agent`. Se reconoce por
+    `\LP-CineVault-Bot\cinevault-bot.exe` (sin importar mayúsculas) seguido del argumento `agent`; con otro argumento no es el
+    bot. La versión sale de `version.txt`, al lado del exe del proceso, solo si parece una versión (si no, ninguna). El detector
+    lo da por instalado si existe `config.botExe` (por defecto esa ruta, con el `LOCALAPPDATA` real del backend).
+  - **Desarrollo:** `node.exe` con `\media-bot\agent\agent.js` o la vieja `\pelis-bot\agent\agent.js`. Sin versión.
+  - Ningún otro `agent.js` cuenta (antes la sonda aceptaba cualquiera): mover el repo del bot lo deja como apagado.
+  - Frenar busca `node.exe` y `cinevault-bot.exe` con esas mismas rutas (`STOP_BOT`). **Sin probar en real** con el exe instalado.
 - **Bot:** `agent.log` no sirve como latido, porque solo escribe cuando hay eventos. Saber si atiende
   pedidos requiere agregarle un latido en `pelis-bot`.
 

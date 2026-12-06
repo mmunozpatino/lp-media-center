@@ -46,6 +46,48 @@ function localService(id, extra = {}) {
   );
 }
 
+// --- The Telegram bot's process ---
+// Two forms, both started by the 'Pelis Bot Agent' task:
+// - installed by instalar-bot.exe: %LOCALAPPDATA%\Programs\LP-CineVault-Bot\cinevault-bot.exe agent, with version.txt
+//   next to it;
+// - development: node.exe ...\media-bot\agent\agent.js (or the old ...\pelis-bot\agent\agent.js, from before the
+//   bot moved to its own repo on 2026-11-13).
+// Nothing else counts, not even another agent.js: moving the bot's repo leaves it as down in the app.
+
+export const BOT_EXE_NAME = 'cinevault-bot.exe';
+const BOT_EXE_PART = '\\LP-CineVault-Bot\\cinevault-bot.exe';
+const BOT_SCRIPT_PARTS = ['\\media-bot\\agent\\agent.js', '\\pelis-bot\\agent\\agent.js'];
+const BOT_PROCESS_FILTER = `Name=''node.exe'' OR Name=''${BOT_EXE_NAME}''`;
+// The exe path (quoted or not) followed by the 'agent' argument. Either slash, so the tests also run on Linux.
+const BOT_EXE_COMMAND = /^\s*(?:"([^"]*[\\/]lp-cinevault-bot[\\/]cinevault-bot\.exe)"|(\S*[\\/]lp-cinevault-bot[\\/]cinevault-bot\.exe))\s+agent(?:\s|$)/i;
+const BOT_SCRIPT_COMMAND = /[\\/](?:media-bot|pelis-bot)[\\/]agent[\\/]agent\.js(?:["\s]|$)/i;
+
+/** Where instalar-bot.exe leaves the bot (only to tell the wizard it is installed). */
+const defaultBotExe = () =>
+  path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'LP-CineVault-Bot', BOT_EXE_NAME);
+
+/** The installed bot's exe if this command line is it, or null. */
+export function installedBotExe(commandLine) {
+  const match = BOT_EXE_COMMAND.exec(String(commandLine ?? ''));
+  return match ? match[1] ?? match[2] : null;
+}
+
+/** 'installed', 'script' (development, node + agent.js) or null if this command line is not the bot. */
+export function botProcessKind(commandLine) {
+  if (installedBotExe(commandLine)) return 'installed';
+  return BOT_SCRIPT_COMMAND.test(String(commandLine ?? '')) ? 'script' : null;
+}
+
+/** The version in version.txt next to the installed exe, or null if it is missing or looks wrong. */
+async function readBotVersion(exe) {
+  try {
+    const text = (await readFile(path.join(path.dirname(exe), 'version.txt'), 'utf8')).replace(/^\uFEFF/, '').trim();
+    return /^v?\d+(?:\.\d+){0,3}(?:[-+][\w.]{1,20})?$/.test(text) ? text.replace(/^v/, '') : null;
+  } catch {
+    return null;
+  }
+}
+
 export const DEFAULT_CONFIG = {
   services: {
     radarr: localService('radarr', { keyFile: 'C:\\ProgramData\\Radarr\\config.xml' }),
@@ -61,6 +103,7 @@ export const DEFAULT_CONFIG = {
     }),
   },
   tailscaleExe: 'C:\\Program Files\\Tailscale\\tailscale.exe',
+  botExe: defaultBotExe(),
   httpTimeoutMs: 4000,
   commandTimeoutMs: 15000,
   actionCommandTimeoutMs: 30000,
@@ -370,14 +413,16 @@ const PROBES = {
   async bot(config, run) {
     const processes = await powerShellList(
       run,
-      "Get-CimInstance Win32_Process -Filter 'Name=''node.exe''' | Select-Object CommandLine,CreationDate | ConvertTo-Json -Compress",
+      `Get-CimInstance Win32_Process -Filter '${BOT_PROCESS_FILTER}' | Select-Object CommandLine,CreationDate | ConvertTo-Json -Compress`,
       { timeoutMs: config.commandTimeoutMs },
     );
-    const agent = processes.find((process) => /(?:^|[\s"\\/])agent\.js(?:["\s]|$)/i.test(process.CommandLine ?? ''));
+    const agent = processes.find((process) => botProcessKind(process.CommandLine));
     if (!agent) throw new ProbeError('down', 'No encontré el proceso');
+    const exe = installedBotExe(agent.CommandLine);
     return {
       state: 'ok',
-      version: null,
+      // Only the installed build has a version.txt; the development form (node + agent.js) has none.
+      version: exe ? await readBotVersion(exe) : null,
       startedAt: toIso(agent.CreationDate),
       detail: 'Proceso activo. No indica si atiende pedidos',
       issues: [],
@@ -950,6 +995,12 @@ const STOP_QBITTORRENT =
 const STOP_JELLYFIN =
   "Get-Process 'Jellyfin.Windows.Tray','jellyfin' -ErrorAction SilentlyContinue | Stop-Process -Force";
 
+// Stops the bot in either form: the node.exe of agent.js or the installed exe run with 'agent'.
+const STOP_BOT =
+  `Get-CimInstance Win32_Process -Filter '${BOT_PROCESS_FILTER}' | Where-Object { ` +
+  BOT_SCRIPT_PARTS.map((part) => `$_.CommandLine -like '*${part}*'`).join(' -or ') +
+  ` -or ($_.CommandLine -like '*${BOT_EXE_PART}*' -and $_.CommandLine -match '\\.exe"?\\s+agent(\\s|$)') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
+
 async function powerShellAction(run, script, config) {
   try {
     await runPowerShell(run, script, { timeoutMs: config.actionCommandTimeoutMs });
@@ -1027,18 +1078,18 @@ const CONTROLS = {
   },
   // Matches C:\Seerr\node\node.exe and C:\Develop\seerr\node\node.exe: PowerShell's -like ignores case.
   seerr: taskControl('Seerr', '\\seerr\\node\\node.exe', 'No se podrán hacer pedidos hasta que lo levantes.'),
-  bot: taskControl(
-    'Pelis Bot Agent',
-    // Desde el 2026-11-13 el bot está en su propio repo, media-bot; la ruta vieja queda por si otra PC la usa.
-    ['\\media-bot\\agent\\agent.js', '\\pelis-bot\\agent\\agent.js'],
-    'El bot de Telegram deja de atender pedidos hasta que lo levantes.',
-  ),
+  // The same task starts either form of the bot (installed exe or development agent.js).
+  bot: {
+    stopWarning: 'El bot de Telegram deja de atender pedidos hasta que lo levantes.',
+    start: (run, config) => powerShellAction(run, "Start-ScheduledTask -TaskName 'Pelis Bot Agent'", config),
+    stop: (run, config) => powerShellAction(run, STOP_BOT, config),
+  },
 };
 
 // --- Which programs are on this PC (first-run wizard) ---
 // Only for the wizard: it asks each program if it is up, with short timeouts and all at once. No keys are read and
-// nothing is touched: the HTTP programs only have to answer something on their port, the bot is its node.exe with
-// agent.js and Tailscale is `tailscale status`. "Installed" only checks that a file exists, without opening it.
+// nothing is touched: the HTTP programs only have to answer something on their port, the bot is its process (installed
+// exe or node.exe with agent.js) and Tailscale is `tailscale status`. "Installed" only checks that a file exists, without opening it.
 
 const JELLYFIN_SERVER_EXE = 'C:\\Program Files\\Jellyfin\\Server\\jellyfin.exe';
 const HTTP_DETECT_IDS = ['radarr', 'sonarr', 'prowlarr', 'bazarr', 'qbittorrent', 'jellyfin', 'seerr'];
@@ -1054,7 +1105,7 @@ function installMarkers(config, mailboxFile) {
     qbittorrent: [services.qbittorrent?.exe ?? QBITTORRENT_EXE],
     jellyfin: services.jellyfin?.exe ? [services.jellyfin.exe] : [JELLYFIN_SERVER_EXE, JELLYFIN_TRAY_EXE],
     seerr: [services.seerr?.keyFile].flat(),
-    bot: [mailboxFile],
+    bot: [mailboxFile, config.botExe],
     tailscale: [config.tailscaleExe],
   };
 }

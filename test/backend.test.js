@@ -8,6 +8,7 @@ import { after, before, describe, it } from 'node:test';
 
 import {
   DEFAULT_CONFIG,
+  botProcessKind,
   compareVersions,
   createApp,
   createAuth,
@@ -72,7 +73,7 @@ async function fakeService(routes, requiredKey) {
 
 const NODE_LIST = JSON.stringify([
   { CommandLine: 'node C:\\otro\\server.js' },
-  { CommandLine: `"C:\\Program Files\\nodejs\\node.exe" C:\\Develop\\pelis-bot\\agent.js --token ${KEYS.seerr}` },
+  { CommandLine: `"C:\\Program Files\\nodejs\\node.exe" C:\\Develop\\pelis-bot\\agent\\agent.js --token ${KEYS.seerr}` },
 ]);
 const DISK_LIST = JSON.stringify([
   { DeviceID: 'C:', VolumeName: '', Size: 1000, FreeSpace: 500 },
@@ -342,6 +343,51 @@ describe('estado de cada parte', () => {
     assert.equal(partOf(status, 'bot').state, 'down');
     const empty = await createCollector(config, { run: fakeRun({ nodes: '' }), lanIp: async () => null })();
     assert.equal(partOf(empty, 'bot').state, 'down');
+  });
+
+  it('el bot se reconoce instalado, en media-bot o en la vieja pelis-bot, y ningún otro proceso', () => {
+    // Instalado por instalar-bot.exe, con el argumento agent y sin importar mayúsculas.
+    assert.equal(botProcessKind('"C:\\Users\\Ejemplo\\AppData\\Local\\Programs\\LP-CineVault-Bot\\cinevault-bot.exe" agent'), 'installed');
+    assert.equal(botProcessKind('C:\\Ejemplo\\lp-cinevault-bot\\CINEVAULT-BOT.EXE agent'), 'installed');
+    // La forma de desarrollo, en su repo media-bot y en la ruta vieja de pelis-bot.
+    assert.equal(botProcessKind('"C:\\Program Files\\nodejs\\node.exe" C:\\Ejemplo\\media-bot\\agent\\agent.js'), 'script');
+    assert.equal(botProcessKind('node.exe "C:\\Ejemplo\\pelis-bot\\agent\\agent.js"'), 'script');
+    // Otros procesos no son el bot.
+    assert.equal(botProcessKind('node C:\\otro\\agent.js'), null, 'otro agent.js');
+    assert.equal(botProcessKind('"C:\\Program Files\\nodejs\\node.exe" C:\\otro\\server.js'), null, 'otro node.exe');
+    assert.equal(botProcessKind('node C:\\Ejemplo\\media-bot\\agent\\agent.js.bak'), null);
+    assert.equal(botProcessKind('"C:\\Ejemplo\\LP-CineVault-Bot\\cinevault-bot.exe" install'), null, 'sin el argumento agent');
+    assert.equal(botProcessKind('"C:\\Ejemplo\\LP-CineVault-Bot\\cinevault-bot.exe" agentx'), null);
+    assert.equal(botProcessKind('"C:\\Ejemplo\\Otro\\cinevault-bot.exe" agent'), null, 'fuera de su carpeta');
+    assert.equal(botProcessKind(null), null);
+  });
+
+  it('el bot instalado muestra la versión de su version.txt; el de desarrollo, ninguna', async () => {
+    const config = await buildConfig();
+    const folder = path.join(tmp, 'LP-CineVault-Bot');
+    fs.mkdirSync(folder, { recursive: true });
+    const exe = path.join(folder, 'cinevault-bot.exe');
+    const collect = (version) => {
+      if (version === undefined) fs.rmSync(path.join(folder, 'version.txt'), { force: true });
+      else fs.writeFileSync(path.join(folder, 'version.txt'), version);
+      const nodes = JSON.stringify([
+        { CommandLine: 'node C:\\otro\\server.js', CreationDate: null },
+        { CommandLine: `"${exe}" agent`, CreationDate: '/Date(1793973142539)/' },
+      ]);
+      return createCollector(config, { run: fakeRun({ nodes }), lanIp: async () => null })();
+    };
+    let bot = partOf(await collect('\uFEFF0.1.42\r\n'), 'bot');
+    assert.equal(bot.state, 'ok');
+    assert.equal(bot.version, '0.1.42');
+    assert.equal(bot.startedAt, new Date(1793973142539).toISOString());
+    assert.equal(partOf(await collect('v0.2.7'), 'bot').version, '0.2.7');
+    assert.equal(partOf(await collect('<b>raro</b>'), 'bot').version, null, 'algo que no es una versión');
+    bot = partOf(await collect(undefined), 'bot');
+    assert.equal(bot.state, 'ok', 'sin version.txt sigue prendido');
+    assert.equal(bot.version, null);
+    const dev = await createCollector(config, { run: fakeRun(), lanIp: async () => null })();
+    assert.equal(partOf(dev, 'bot').state, 'ok');
+    assert.equal(partOf(dev, 'bot').version, null, 'el de desarrollo no tiene version.txt');
   });
 
   it('Tailscale detenido o ausente se informa sin romper el resto', async () => {
@@ -618,6 +664,12 @@ describe('frenar y levantar', () => {
     // El bot vive en el repo media-bot; la ruta vieja de pelis-bot sigue valiendo, y ningún otro agent.js.
     assert.match(state.calls[0].at(-1), /-like '\*\\media-bot\\agent\\agent\.js\*' -or \$_\.CommandLine -like '\*\\pelis-bot\\agent\\agent\.js\*'/);
     assert.doesNotMatch(state.calls[0].at(-1), /-like '\*agent\.js\*'/);
+    // Y el bot instalado, solo si corre con el argumento agent.
+    assert.match(state.calls[0].at(-1), /Name=''node\.exe'' OR Name=''cinevault-bot\.exe''/);
+    assert.ok(
+      state.calls[0].at(-1).includes(`$_.CommandLine -like '*\\LP-CineVault-Bot\\cinevault-bot.exe*' -and $_.CommandLine -match '\\.exe"?\\s+agent(\\s|$)'`),
+      state.calls[0].at(-1),
+    );
     assert.match(state.calls[0].at(-1), /Stop-Process/);
     const started = await act('bot', 'start');
     assert.equal(started.ok, true);
@@ -841,7 +893,7 @@ describe('datos del rediseño', () => {
       );
       const nodes = JSON.stringify([
         { CommandLine: 'node C:\\otro\\server.js', CreationDate: '/Date(1000)/' },
-        { CommandLine: 'node C:\\Develop\\pelis-bot\\agent.js', CreationDate: '/Date(1793973142539)/' },
+        { CommandLine: 'node C:\\Develop\\pelis-bot\\agent\\agent.js', CreationDate: '/Date(1793973142539)/' },
       ]);
       const status = await collectWith(
         {

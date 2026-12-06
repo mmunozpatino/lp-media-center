@@ -418,6 +418,23 @@ describe('buscar los programas de esta PC (asistente)', () => {
     assert.deepEqual(found.tailscale, { running: false, installed: false });
   });
 
+  it('el bot de instalar-bot.exe cuenta como instalado y, corriendo con agent, como prendido', async () => {
+    const config = { ...(await detectConfig([])), botExe: 'C:\\Ejemplo\\Programs\\LP-CineVault-Bot\\cinevault-bot.exe' };
+    const options = (processes) => ({
+      run: async (file) => {
+        if (file === 'powershell.exe') return JSON.stringify(processes);
+        throw new Error('no anda');
+      },
+      exists: (file) => file === config.botExe,
+      timeoutMs: 800,
+      mailboxFile: path.join(tmp, 'no-hay-bot.json'),
+    });
+    let [, { servers: found }] = await createDetector(config, options([{ CommandLine: 'node C:\\otro\\server.js' }]))();
+    assert.deepEqual(found.bot, { running: false, installed: true }, 'instalado, sin correr');
+    [, { servers: found }] = await createDetector(config, options([{ CommandLine: `"${config.botExe}" agent` }]))();
+    assert.deepEqual(found.bot, { running: true, installed: true });
+  });
+
   it('la ruta responde solo a la app de esta PC', async () => {
     let calls = 0;
     const server = createApp(async () => ({ parts: [] }), {
